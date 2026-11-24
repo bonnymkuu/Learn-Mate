@@ -1,0 +1,115 @@
+@import url('https://fonts.googleapis.com/css2?family=Fredoka:wght@500;600;700&family=Inter:wght@400;500;600&display=swap');
+
+:root {
+  --navy-bg: #0f172a;
+  --indigo-bg: #1e1b4b;
+  --sky-blue: #38bdf8;
+  --vibrant-pink: #ec4899;
+  --soft-purple: #8b5cf6;
+}
+
+body {
+  background: linear-gradient(135deg, var(--navy-bg) 0%, var(--indigo-bg) 55%, #311042 100%);
+  font-family: 'Inter', sans-serif;
+  min-height: 100vh;
+  margin: 0;
+}
+
+.font-fun {
+  font-family: 'Fredoka', cursive;
+}
+
+.glass-sidebar {
+  background: rgba(15, 23, 42, 0.92);
+  backdrop-filter: blur(16px);
+  border-right: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.glass-panel {
+  background: rgba(255, 255, 255, 0.94);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.5);
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.28);
+}
+
+.glow-strip {
+  height: 4px;
+  background: linear-gradient(90deg, var(--sky-blue), var(--vibrant-pink), var(--soft-purple));
+  background-size: 200% 200%;
+  animation: gradientShift 4s ease infinite;
+}
+
+@keyframes gradientShift {
+  0% { background-position: 0% 50%; }
+  50% { background-position: 100% 50%; }
+  100% { background-position: 0% 50%; }
+}
+
+.btn-gradient {
+  background: linear-gradient(135deg, var(--sky-blue), var(--soft-purple));
+  border: none;
+  color: white;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.btn-gradient:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px rgba(139, 92, 246, 0.45);
+  color: white;
+}
+
+.nav-pill-btn {
+  background: transparent;
+  border: none;
+  color: #cbd5e1;
+  transition: all 0.2s ease;
+  text-align: left;
+}
+
+.nav-pill-btn:hover {
+  background: rgba(255, 255, 255, 0.1);
+  color: white;
+  transform: translateX(4px);
+}
+
+.nav-pill-btn.active {
+  background: linear-gradient(135deg, var(--vibrant-pink), var(--soft-purple));
+  color: white;
+  font-weight: 600;
+  box-shadow: 0 4px 15px rgba(236, 72, 153, 0.4);
+}
+
+.bot-bubble {
+  background: linear-gradient(135deg, #ffffff, #eef2ff);
+  color: #1e293b;
+  border: 1px solid #c7d2fe;
+  border-top-left-radius: 4px !important;
+  font-size: 1.08rem;
+  line-height: 1.75;
+}
+
+.user-bubble {
+  background: linear-gradient(135deg, var(--sky-blue), #2563eb);
+  color: white;
+  border-top-right-radius: 4px !important;
+  font-size: 1.05rem;
+}
+
+.bounce-icon {
+  display: inline-block;
+  animation: bounceFloat 2.2s infinite ease-in-out;
+}
+
+@keyframes bounceFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-6px); }
+}
+
+.hover-lift {
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.hover-lift:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 12px 24px rgba(0, 0, 0, 0.12) !important;
+}

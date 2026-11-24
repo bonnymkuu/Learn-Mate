@@ -1,0 +1,87 @@
+:root {
+  --nav-navy: #172554;
+  --sky-blue: #38bdf8;
+  --vibrant-pink: #ec4899;
+  --soft-purple: #8b5cf6;
+}
+
+body.bg-gradient-custom {
+  background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 50%, #311042 100%);
+  font-family: 'Inter', sans-serif;
+  color: #1e293b;
+}
+
+.font-fun {
+  font-family: 'Fredoka', cursive;
+}
+
+/* Glassmorphism Panels */
+.glass-panel {
+  background: rgba(255, 255, 255, 0.92);
+  backdrop-filter: blur(16px);
+  border: 1px solid rgba(255, 255, 255, 0.4);
+  box-shadow: 0 20px 40px rgba(0, 0, 0, 0.3);
+}
+
+.glass-card {
+  background: rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(10px);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+}
+
+/* Glowing Animated Borders */
+.bg-glow-bar {
+  background: linear-gradient(90deg, var(--sky-blue), var(--vibrant-pink), var(--soft-purple));
+  animation: glowMove 4s infinite linear;
+}
+
+@keyframes glowMove {
+  0% { filter: hue-rotate(0deg); }
+  100% { filter: hue-rotate(360deg); }
+}
+
+/* Buttons & Badges */
+.btn-gradient {
+  background: linear-gradient(135deg, var(--sky-blue), var(--soft-purple));
+  border: none;
+  transition: transform 0.2s ease, box-shadow 0.2s ease;
+}
+
+.btn-gradient:hover {
+  transform: translateY(-2px);
+  box-shadow: 0 8px 20px rgba(139, 92, 246, 0.4);
+}
+
+.bg-pink {
+  background-color: var(--vibrant-pink);
+}
+
+/* Chat Bubbles */
+.chat-container {
+  height: 320px;
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+}
+
+.bot-bubble {
+  background: #ede9fe;
+  color: #4c1d95;
+  border-top-left-radius: 4px;
+}
+
+.user-bubble {
+  background: linear-gradient(135deg, var(--sky-blue), #0ea5e9);
+  color: white;
+  border-top-right-radius: 4px;
+}
+
+/* Playful Animations */
+@keyframes bounceSlow {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-6px); }
+}
+
+.animate-bounce {
+  display: inline-block;
+  animation: bounceSlow 2s infinite ease-in-out;
+}
