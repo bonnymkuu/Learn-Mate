@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
-
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
+import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
+import { auth, db } from '../../firebase';
 
 const EMOJI_BANK = [
   { icon: '🍎', name: 'Apple' },
@@ -12,7 +12,7 @@ const EMOJI_BANK = [
   { icon: '🔮', name: 'Orb' },
   { icon: '👑', name: 'Crown' },
   { icon: '🦁', name: 'Lion' },
-  { icon: '🧬', name: 'DNA' }
+  { icon: '🧬', name: 'DNA' },
 ];
 
 const DISTRACTIONS = [
@@ -20,8 +20,65 @@ const DISTRACTIONS = [
   '👾 ALIEN INTERCEPT: Decode the variables!',
   '🔥 COMBO MULTIPLIER ACTIVE: Keep the streak alive!',
   '⚡ TURBO CORE ENGAGED: Mental math at light speed!',
-  '🛡️ SHIELD INTEGRITY CRITICAL: Do not miss!'
+  '🛡️ SHIELD INTEGRITY CRITICAL: Do not miss!',
 ];
+
+function randInt(min, max) {
+  return Math.floor(Math.random() * (max - min + 1)) + min;
+}
+
+// Procedural Speed Arithmetic Generator (Easy / Medium / Hard)
+function generateArithmeticChallenge(difficulty = 'medium') {
+  for (let attempt = 1; attempt <= 100; attempt++) {
+    let expression = '';
+    let result = 0;
+
+    if (difficulty === 'easy') {
+      const n1 = randInt(10, 35);
+      const n2 = randInt(5, 25);
+      const op = Math.random() < 0.5 ? '+' : '-';
+      expression = `${n1} ${op} ${n2}`;
+      result = op === '+' ? n1 + n2 : n1 - n2;
+    } else if (difficulty === 'hard') {
+      const n1 = randInt(15, 50);
+      const n2 = randInt(10, 40);
+      const n3 = randInt(2, 12);
+      const op = Math.random() < 0.5 ? '+' : '-';
+      const inner = op === '+' ? n1 + n2 : n1 - n2;
+      expression = `(${n1} ${op} ${n2}) + ${n3}`;
+      result = inner + n3;
+    } else {
+      const n1 = randInt(20, 60);
+      const n2 = randInt(20, 60);
+      const op = Math.random() < 0.5 ? '+' : '-';
+      expression = `${n1} ${op} ${n2}`;
+      result = op === '+' ? n1 + n2 : n1 - n2;
+    }
+
+    if (Number.isInteger(result) && result >= 0 && result <= 100) {
+      const complexity = attempt > 50 ? 'hard' : attempt > 20 ? 'medium' : difficulty;
+      return {
+        id: `${Date.now()}_${Math.random()}`,
+        mode: 'arithmetic',
+        expression,
+        distractionText: DISTRACTIONS[randInt(0, DISTRACTIONS.length - 1)],
+        answer: result,
+        complexity,
+      };
+    }
+  }
+
+  const a = randInt(1, 9);
+  const b = randInt(1, 9);
+  return {
+    id: `${Date.now()}`,
+    mode: 'arithmetic',
+    expression: `${a} + ${b}`,
+    distractionText: DISTRACTIONS[0],
+    answer: a + b,
+    complexity: 'easy',
+  };
+}
 
 // Procedural Emoji Algebra Generator (Levels 1, 2, and 3)
 function generateEmojiAlgebra(level) {
@@ -30,7 +87,6 @@ function generateEmojiAlgebra(level) {
   const distractionText = DISTRACTIONS[Math.floor(Math.random() * DISTRACTIONS.length)];
 
   if (level === 1) {
-    // Level 1: 1 Unknown, 1 Equation (e.g., 2🍎 + 5 = 17  =>  🍎 = ?)
     const x = Math.floor(Math.random() * 11) + 2; // 2..12
     const coeff = Math.floor(Math.random() * 4) + 2; // 2..5
     const offset = Math.floor(Math.random() * 15) + 1;
@@ -41,21 +97,18 @@ function generateEmojiAlgebra(level) {
       id: Date.now(),
       mode: 'algebra',
       level: 1,
-      equations: [
-        `${coeff}${e1.icon} ${isAdd ? '+' : '−'} ${offset} = ${rhs}`
-      ],
+      equations: [`${coeff}${e1.icon} ${isAdd ? '+' : '−'} ${offset} = ${rhs}`],
       targetEmoji: e1.icon,
       targetName: e1.name,
       answer: x,
       distractionText,
-      complexity: 'LVL 1 • 1 UNKNOWN'
+      complexity: 'LVL 1 • 1 UNKNOWN',
     };
   }
 
   if (level === 2) {
-    // Level 2: 2 Unknowns, 2 Equations (e.g., 🍎 + 🚀 = 14, 🍎 − 🚀 = 4 => 🚀 = ?)
     const x = Math.floor(Math.random() * 9) + 4; // 4..12
-    let y = Math.floor(Math.random() * 8) + 2;  // 2..9
+    let y = Math.floor(Math.random() * 8) + 2; // 2..9
     if (x === y) y += 1;
 
     const eq1 = `${e1.icon} + ${e2.icon} = ${x + y}`;
@@ -80,11 +133,10 @@ function generateEmojiAlgebra(level) {
       targetName: askFirst ? e1.name : e2.name,
       answer: askFirst ? x : y,
       distractionText,
-      complexity: 'LVL 2 • 2 UNKNOWNS'
+      complexity: 'LVL 2 • 2 UNKNOWNS',
     };
   }
 
-  // Level 3: 3 Unknowns, 3 Equations (Triangular / System cascade)
   const x = Math.floor(Math.random() * 7) + 3; // 3..9
   const y = Math.floor(Math.random() * 7) + 2; // 2..8
   const z = Math.floor(Math.random() * 7) + 2; // 2..8
@@ -93,7 +145,6 @@ function generateEmojiAlgebra(level) {
   const eq2 = `${e1.icon} + ${e2.icon} = ${x + y}`;
   const eq3 = `${e1.icon} + ${e2.icon} + ${e3.icon} = ${x + y + z}`;
 
-  // Shuffle equation order so player has to scan the system
   const equations = [eq1, eq2, eq3].sort(() => 0.5 - Math.random());
 
   return {
@@ -105,7 +156,7 @@ function generateEmojiAlgebra(level) {
     targetName: e3.name,
     answer: z,
     distractionText,
-    complexity: 'LVL 3 • 3 UNKNOWNS'
+    complexity: 'LVL 3 • 3 UNKNOWNS',
   };
 }
 
@@ -134,32 +185,10 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
     return algebraLevel === 1 ? 75 : algebraLevel === 2 ? 90 : 120;
   };
 
-  // Load next Arithmetic or Emoji Algebra problem
-  const loadNextQuestion = async (mode = gameMode, diff = difficulty, algLvl = algebraLevel) => {
-    if (mode === 'algebra') {
-      const nextAlg = generateEmojiAlgebra(algLvl);
-      setQuestion(nextAlg);
-      setUserAnswer('');
-      setTimeout(() => inputRef.current?.focus(), 50);
-      return;
-    }
-
-    try {
-      const res = await fetch(`${API_BASE}/api/challenge/next?difficulty=${diff}`);
-      const data = await res.json();
-      setQuestion({ ...data, mode: 'arithmetic' });
-    } catch (err) {
-      const a = Math.floor(Math.random() * 41) + 20;
-      const b = Math.floor(Math.random() * 20) + 1;
-      setQuestion({
-        id: Date.now(),
-        mode: 'arithmetic',
-        expression: `${a} - ${b}`,
-        distractionText: '⚡ Lightning Round! Stay sharp!',
-        answer: a - b,
-        complexity: diff
-      });
-    }
+  const loadNextQuestion = (mode = gameMode, diff = difficulty, algLvl = algebraLevel) => {
+    const nextQ =
+      mode === 'algebra' ? generateEmojiAlgebra(algLvl) : generateArithmeticChallenge(diff);
+    setQuestion(nextQ);
     setUserAnswer('');
     setTimeout(() => inputRef.current?.focus(), 50);
   };
@@ -193,34 +222,19 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
     const xpEarned = finalScore * 2;
 
     try {
-      const formData = new URLSearchParams();
-      formData.append('assessment_type', 'Quick Challenge');
-      formData.append('subject', modeLabel);
-      formData.append('topic', topicLabel);
-      formData.append('score', String(finalScore));
-      formData.append('total_marks', String(totalMarks));
-      formData.append('xp_earned', String(xpEarned));
-
-      await fetch(`${API_BASE}/api/challenge/save-score`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: formData.toString()
-      });
-
-      const history = JSON.parse(localStorage.getItem('learnmate_exam_history') || '[]');
-      history.push({
-        type: 'Quick Challenge',
+      await addDoc(collection(db, 'assessment_results'), {
+        userId: auth.currentUser?.uid || null,
         grade: selectedGrade,
+        assessment_type: 'Quick Challenge',
         subject: modeLabel,
         topic: topicLabel,
         score: finalScore,
-        total: totalMarks,
-        xpEarned,
-        timestamp: new Date().toISOString()
+        total_marks: totalMarks,
+        xp_earned: xpEarned,
+        created_at: serverTimestamp(),
       });
-      localStorage.setItem('learnmate_exam_history', JSON.stringify(history));
     } catch (e) {
-      console.error('Could not save Quick Challenge score:', e);
+      console.error('Could not save Quick Challenge score to Firestore:', e);
     } finally {
       setSaving(false);
     }
@@ -270,7 +284,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
         text:
           newStreak >= 3
             ? `🔥 ${newStreak}x OVERDRIVE! +${points} PTS`
-            : `⚡ CRITICAL HIT! +${points} PTS`
+            : `⚡ CRITICAL HIT! +${points} PTS`,
       });
       loadNextQuestion(gameMode, difficulty, algebraLevel);
     } else {
@@ -285,7 +299,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
 
       setFeedback({
         type: 'miss',
-        text: `💥 SHIELD BREACH! Answer was ${reveal}`
+        text: `💥 SHIELD BREACH! Answer was ${reveal}`,
       });
       if (lives - 1 > 0) {
         loadNextQuestion(gameMode, difficulty, algebraLevel);
@@ -305,7 +319,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
       className={`arcade-engine-chassis p-4 rounded-4 text-white position-relative overflow-hidden ${screenEffect}`}
       style={{ minHeight: '78vh' }}
     >
-      {/* EMBEDDED GAME ENGINE CSS & KEYFRAMES */}
       <style>{`
         .arcade-engine-chassis {
           background:
@@ -318,7 +331,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
             inset 0 0 40px rgba(0, 0, 0, 0.75);
         }
 
-        /* Subtle 3D Perspective Grid Floor */
         .arcade-grid-bg {
           position: absolute;
           inset: 0;
@@ -330,7 +342,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
           z-index: 0;
         }
 
-        /* CRT Scanline Overlay */
         .arcade-scanlines {
           position: absolute;
           inset: 0;
@@ -350,7 +361,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
           z-index: 2;
         }
 
-        /* Gold Light Sweep Divider */
         .gold-sweep-line {
           height: 2px;
           background: linear-gradient(90deg, transparent, #facc15, #ec4899, #38bdf8, transparent);
@@ -363,7 +373,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
           100% { background-position: -200% 0; }
         }
 
-        /* Game Engine Tactile Buttons */
         .engine-btn {
           transition: transform 0.12s cubic-bezier(0.34, 1.56, 0.64, 1), box-shadow 0.15s ease;
         }
@@ -374,7 +383,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
           transform: translateY(3px) scale(0.98);
         }
 
-        /* Equation Hologram Stage */
         .holo-stage {
           background: rgba(9, 14, 28, 0.85);
           backdrop-filter: blur(12px);
@@ -395,7 +403,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
           50% { transform: translateY(-4px); }
         }
 
-        /* Hit & Miss Screen Feedback */
         .shake {
           animation: chassisShake 0.4s cubic-bezier(.36,.07,.19,.97) both;
           border-color: #ef4444 !important;
@@ -420,11 +427,9 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
         }
       `}</style>
 
-      {/* BACKGROUND GRAPHIC LAYERS */}
       <div className="arcade-grid-bg" />
       <div className="arcade-scanlines" />
 
-      {/* DECORATIVE SVG CORNER BRACKETS */}
       <svg className="position-absolute top-0 start-0 m-2 opacity-75" width="36" height="36" viewBox="0 0 36 36" fill="none">
         <path d="M2 34V2H34" stroke="#facc15" strokeWidth="3" />
       </svg>
@@ -442,7 +447,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
         {/* ==================== TOP ENGINE HUD ==================== */}
         <div className="d-flex flex-wrap justify-content-between align-items-center gap-3 pb-3">
           <div className="d-flex align-items-center gap-3">
-            {/* Custom SVG Game Emblem */}
             <svg width="46" height="46" viewBox="0 0 48 48" fill="none">
               <polygon
                 points="24,2 44,13 44,35 24,46 4,35 4,13"
@@ -459,7 +463,10 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
               <div className="d-flex align-items-center gap-2">
                 <span
                   className="badge rounded-pill px-2 py-1 fw-bold text-dark"
-                  style={{ background: 'linear-gradient(90deg, #facc15, #fb923c)', fontSize: '0.68rem' }}
+                  style={{
+                    background: 'linear-gradient(90deg, #facc15, #fb923c)',
+                    fontSize: '0.68rem',
+                  }}
                 >
                   LEARNMATE ENGINE v2.6
                 </span>
@@ -470,7 +477,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                 style={{
                   color: '#38bdf8',
                   textShadow: '0 0 14px rgba(56, 189, 248, 0.65)',
-                  letterSpacing: '0.5px'
+                  letterSpacing: '0.5px',
                 }}
               >
                 {gameMode === 'algebra' ? 'Emoji Algebra Decoder' : 'Speed Arithmetic Blitz'}
@@ -478,10 +485,8 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
             </div>
           </div>
 
-          {/* ACTIVE GAMEPLAY TELEMETRY */}
           {gameState === 'playing' && (
             <div className="d-flex flex-wrap align-items-center gap-2">
-              {/* SVG Shield Hearts */}
               <div className="hud-chip px-3 py-2 rounded-4 d-flex align-items-center gap-2">
                 <div>
                   <small className="d-block text-danger fw-bold" style={{ fontSize: '0.62rem' }}>
@@ -502,7 +507,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                 </div>
               </div>
 
-              {/* Streak Multiplier */}
               <div className="hud-chip px-3 py-2 rounded-4 border-warning">
                 <small className="d-block text-warning fw-bold" style={{ fontSize: '0.62rem' }}>
                   COMBO
@@ -510,7 +514,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                 <span className="fs-5 fw-bold text-warning">{streak}x 🔥</span>
               </div>
 
-              {/* Score */}
               <div className="hud-chip px-3 py-2 rounded-4 border-info">
                 <small className="d-block text-info fw-bold" style={{ fontSize: '0.62rem' }}>
                   SCORE
@@ -518,9 +521,11 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                 <span className="fs-5 fw-bold text-info">{score}</span>
               </div>
 
-              {/* SVG Circular Reactor Timer */}
               <div className="hud-chip px-3 py-1 rounded-4 d-flex align-items-center gap-2">
-                <div className="position-relative d-flex align-items-center justify-content-center" style={{ width: 60, height: 60 }}>
+                <div
+                  className="position-relative d-flex align-items-center justify-content-center"
+                  style={{ width: 60, height: 60 }}
+                >
                   <svg width="60" height="60" style={{ transform: 'rotate(-90deg)' }}>
                     <circle
                       cx="30"
@@ -560,14 +565,22 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
         {/* ==================== 1. LOBBY SCREEN ==================== */}
         {gameState === 'lobby' && (
           <div className="text-center py-3 px-2">
-            {/* MODE SELECTOR TABS */}
-            <div className="d-inline-flex p-1 rounded-pill mb-4" style={{ background: 'rgba(15,23,42,0.9)', border: '1px solid rgba(56,189,248,0.4)' }}>
+            <div
+              className="d-inline-flex p-1 rounded-pill mb-4"
+              style={{
+                background: 'rgba(15,23,42,0.9)',
+                border: '1px solid rgba(56,189,248,0.4)',
+              }}
+            >
               <button
                 onClick={() => setGameMode('algebra')}
                 className="btn rounded-pill px-4 py-2 fw-bold"
                 style={{
-                  background: gameMode === 'algebra' ? 'linear-gradient(90deg, #ec4899, #8b5cf6)' : 'transparent',
-                  color: '#fff'
+                  background:
+                    gameMode === 'algebra'
+                      ? 'linear-gradient(90deg, #ec4899, #8b5cf6)'
+                      : 'transparent',
+                  color: '#fff',
                 }}
               >
                 🧩 Emoji Algebra
@@ -576,8 +589,11 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                 onClick={() => setGameMode('arithmetic')}
                 className="btn rounded-pill px-4 py-2 fw-bold"
                 style={{
-                  background: gameMode === 'arithmetic' ? 'linear-gradient(90deg, #38bdf8, #2563eb)' : 'transparent',
-                  color: '#fff'
+                  background:
+                    gameMode === 'arithmetic'
+                      ? 'linear-gradient(90deg, #38bdf8, #2563eb)'
+                      : 'transparent',
+                  color: '#fff',
                 }}
               >
                 ⚡ Arithmetic Blitz
@@ -590,33 +606,36 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                   Crack the Emoji Variables!
                 </h2>
                 <p className="text-light opacity-75 mx-auto mb-4" style={{ maxWidth: '560px' }}>
-                  Deduce the hidden numerical value of each emoji symbol. Advance from single equations to 3-variable simultaneous systems!
+                  Deduce the hidden numerical value of each emoji symbol. Advance from single
+                  equations to 3-variable simultaneous systems!
                 </p>
 
-                {/* ALGEBRA LEVEL CARDS (1, 2, 3 UNKNOWNS) */}
-                <div className="row g-3 justify-content-center mx-auto mb-4" style={{ maxWidth: '780px' }}>
+                <div
+                  className="row g-3 justify-content-center mx-auto mb-4"
+                  style={{ maxWidth: '780px' }}
+                >
                   {[
                     {
                       lvl: 1,
                       title: 'LEVEL 1 • 1 UNKNOWN',
                       preview: '2🍎 + 5 = 17  ➔  🍎 = ?',
                       desc: '1 Equation • Linear balance',
-                      time: '75s'
+                      time: '75s',
                     },
                     {
                       lvl: 2,
                       title: 'LEVEL 2 • 2 UNKNOWNS',
                       preview: '🍎 + 🚀 = 14 | 🍎 − 🚀 = 4',
                       desc: '2 Simultaneous Equations',
-                      time: '90s'
+                      time: '90s',
                     },
                     {
                       lvl: 3,
                       title: 'LEVEL 3 • 3 UNKNOWNS',
                       preview: '2💎 = 10 | 💎 + ⚡ = 9 | 💎 + ⚡ + 👑 = 15',
                       desc: '3 Simultaneous Equations',
-                      time: '120s'
-                    }
+                      time: '120s',
+                    },
                   ].map((item) => {
                     const active = algebraLevel === item.lvl;
                     return (
@@ -628,14 +647,18 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                             background: active
                               ? 'linear-gradient(145deg, rgba(236,72,153,0.35), rgba(56,189,248,0.25))'
                               : 'rgba(15, 23, 42, 0.78)',
-                            border: active ? '2px solid #facc15' : '1px solid rgba(255,255,255,0.18)',
+                            border: active
+                              ? '2px solid #facc15'
+                              : '1px solid rgba(255,255,255,0.18)',
                             boxShadow: active ? '0 0 22px rgba(250, 204, 21, 0.35)' : 'none',
-                            color: '#fff'
+                            color: '#fff',
                           }}
                         >
                           <div>
                             <div className="d-flex justify-content-between align-items-center mb-2">
-                              <span className="badge bg-warning text-dark fw-bold">{item.title}</span>
+                              <span className="badge bg-warning text-dark fw-bold">
+                                {item.title}
+                              </span>
                               <small className="text-info fw-bold">⏱️ {item.time}</small>
                             </div>
                             <div
@@ -643,7 +666,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                               style={{
                                 background: 'rgba(0,0,0,0.45)',
                                 fontSize: '0.88rem',
-                                color: '#fde047'
+                                color: '#fde047',
                               }}
                             >
                               {item.preview}
@@ -662,14 +685,15 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                   60-Second Mental Arithmetic Blitz
                 </h2>
                 <p className="text-light opacity-75 mx-auto mb-4" style={{ maxWidth: '520px' }}>
-                  Rapid-fire mental calculations under pressure. Build a 3x streak for bonus overdrive points!
+                  Rapid-fire mental calculations under pressure. Build a 3x streak for bonus
+                  overdrive points!
                 </p>
 
                 <div className="d-flex justify-content-center gap-3 mb-4 flex-wrap">
                   {[
                     { id: 'easy', label: '🌱 Rookie (Easy)', desc: 'Fast warm-up sums' },
                     { id: 'medium', label: '⚡ Challenger (Medium)', desc: 'Classic 20–60 blitz' },
-                    { id: 'hard', label: '🔥 Legend (Hard)', desc: 'Multi-step brackets' }
+                    { id: 'hard', label: '🔥 Legend (Hard)', desc: 'Multi-step brackets' },
                   ].map((tier) => (
                     <button
                       key={tier.id}
@@ -682,7 +706,10 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                             ? 'linear-gradient(135deg, #ec4899 0%, #8b5cf6 100%)'
                             : 'rgba(15, 23, 42, 0.78)',
                         color: '#fff',
-                        border: difficulty === tier.id ? '2px solid #facc15' : '1px solid rgba(255,255,255,0.2)'
+                        border:
+                          difficulty === tier.id
+                            ? '2px solid #facc15'
+                            : '1px solid rgba(255,255,255,0.2)',
                       }}
                     >
                       <div className="fw-bold">{tier.label}</div>
@@ -699,7 +726,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
               style={{
                 background: 'linear-gradient(90deg, #facc15 0%, #38bdf8 100%)',
                 border: '3px solid #fff',
-                boxShadow: '0 6px 0 #090d16, 0 0 25px rgba(56, 189, 248, 0.5)'
+                boxShadow: '0 6px 0 #090d16, 0 0 25px rgba(56, 189, 248, 0.5)',
               }}
             >
               🚀 LAUNCH MISSION
@@ -710,46 +737,49 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
         {/* ==================== 2. ACTIVE GAMEPLAY ARENA ==================== */}
         {gameState === 'playing' && question && (
           <div className="mx-auto py-2" style={{ maxWidth: '680px' }}>
-            {/* Telemetry Ticker Banner */}
             <div
               className="px-3 py-2 rounded-pill mb-3 text-center fw-bold small"
               style={{
                 backgroundColor: 'rgba(236, 72, 153, 0.18)',
                 border: '1px solid rgba(244, 114, 182, 0.5)',
                 color: '#fbcfe8',
-                letterSpacing: '0.5px'
+                letterSpacing: '0.5px',
               }}
             >
               {question.distractionText}
             </div>
 
-            {/* Hit / Miss Feedback Banner */}
             {feedback && (
               <div
                 className="text-center fw-bold rounded-pill py-2 px-4 mb-3 mx-auto"
                 style={{
                   maxWidth: '460px',
-                  background: feedback.type === 'hit' ? 'rgba(34, 197, 94, 0.25)' : 'rgba(239, 68, 68, 0.28)',
+                  background:
+                    feedback.type === 'hit'
+                      ? 'rgba(34, 197, 94, 0.25)'
+                      : 'rgba(239, 68, 68, 0.28)',
                   border: `1px solid ${feedback.type === 'hit' ? '#4ade80' : '#f87171'}`,
-                  color: feedback.type === 'hit' ? '#bbf7d0' : '#fecaca'
+                  color: feedback.type === 'hit' ? '#bbf7d0' : '#fecaca',
                 }}
               >
                 {feedback.text}
               </div>
             )}
 
-            {/* HOLOGRAPHIC EQUATION VIEWPORT */}
             <div className="holo-stage p-4 p-md-5 rounded-4 text-center mb-4 position-relative">
               <span
                 className="badge rounded-pill px-3 py-1 mb-3 text-uppercase"
-                style={{ background: 'rgba(56, 189, 248, 0.2)', border: '1px solid #38bdf8', color: '#7dd3fc' }}
+                style={{
+                  background: 'rgba(56, 189, 248, 0.2)',
+                  border: '1px solid #38bdf8',
+                  color: '#7dd3fc',
+                }}
               >
                 {question.complexity}
               </span>
 
               {question.mode === 'algebra' ? (
                 <div>
-                  {/* System of Equations Stack */}
                   <div className="d-flex flex-column gap-2 my-2">
                     {question.equations.map((eq, idx) => (
                       <div
@@ -760,7 +790,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                           borderLeft: '4px solid #facc15',
                           fontSize: question.level === 3 ? '1.65rem' : '2.1rem',
                           letterSpacing: '2px',
-                          minWidth: '280px'
+                          minWidth: '280px',
                         }}
                       >
                         {eq}
@@ -768,11 +798,11 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                     ))}
                   </div>
 
-                  {/* Target Variable Prompt */}
-                  <div
-                    className="mt-4 pt-3 border-top border-secondary d-flex justify-content-center align-items-center gap-3"
-                  >
-                    <span className="text-uppercase fw-bold text-info" style={{ letterSpacing: '1px' }}>
+                  <div className="mt-4 pt-3 border-top border-secondary d-flex justify-content-center align-items-center gap-3">
+                    <span
+                      className="text-uppercase fw-bold text-info"
+                      style={{ letterSpacing: '1px' }}
+                    >
                       SOLVE FOR:
                     </span>
                     <span className="emoji-pop" style={{ fontSize: '2.8rem' }}>
@@ -791,7 +821,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
               )}
             </div>
 
-            {/* WEAPONIZED ANSWER INPUT BAR */}
             <form onSubmit={handleAnswerSubmit} className="d-flex gap-3">
               <div className="position-relative flex-grow-1">
                 {question.mode === 'algebra' && (
@@ -814,7 +843,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                     backgroundColor: '#0f172a',
                     color: '#facc15',
                     border: '3px solid #38bdf8',
-                    boxShadow: 'inset 0 0 12px rgba(56, 189, 248, 0.35)'
+                    boxShadow: 'inset 0 0 12px rgba(56, 189, 248, 0.35)',
                   }}
                 />
               </div>
@@ -825,7 +854,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                 style={{
                   background: 'linear-gradient(135deg, #ec4899 0%, #8b5cf6 100%)',
                   border: '2px solid #facc15',
-                  boxShadow: '0 4px 15px rgba(236, 72, 153, 0.5)'
+                  boxShadow: '0 4px 15px rgba(236, 72, 153, 0.5)',
                 }}
               >
                 FIRE 🚀
@@ -834,7 +863,8 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
 
             <div className="d-flex justify-content-between align-items-center mt-3 px-2 small text-light opacity-75">
               <span>
-                Press <kbd className="bg-dark border border-secondary px-2 py-1 rounded">Enter</kbd> to fire
+                Press <kbd className="bg-dark border border-secondary px-2 py-1 rounded">Enter</kbd>{' '}
+                to fire
               </span>
               <button
                 type="button"
@@ -850,7 +880,6 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
         {/* ==================== 3. MISSION DEBRIEF / GAME OVER ==================== */}
         {gameState === 'gameover' && (
           <div className="text-center py-4 px-3">
-            {/* Custom SVG Trophy / Shield Shatter Graphic */}
             <div className="mb-3">
               <svg width="96" height="96" viewBox="0 0 100 100">
                 <circle
@@ -873,7 +902,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
             </h2>
             <p className="text-light opacity-75 mb-4">
               {saving
-                ? '💾 Syncing telemetry to LearnMate SQLite database...'
+                ? '☁️ Syncing telemetry to Firebase Firestore...'
                 : '✅ Mission logged to Analytics Report!'}
             </p>
 
@@ -904,7 +933,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                 className="engine-btn btn btn-lg rounded-pill px-5 py-3 fw-bold fs-5 text-dark"
                 style={{
                   background: 'linear-gradient(90deg, #facc15 0%, #fb923c 100%)',
-                  border: '2px solid #fff'
+                  border: '2px solid #fff',
                 }}
               >
                 🔄 Replay Level
@@ -914,7 +943,7 @@ export default function QuickChallenge({ selectedGrade = 'Grade 10' }) {
                 className="engine-btn btn btn-lg rounded-pill px-4 py-3 fw-bold fs-5 text-white"
                 style={{
                   background: 'rgba(255,255,255,0.1)',
-                  border: '2px solid #38bdf8'
+                  border: '2px solid #38bdf8',
                 }}
               >
                 🎛️ Change Mode / Level

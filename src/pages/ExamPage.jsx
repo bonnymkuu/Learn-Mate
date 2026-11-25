@@ -1,10 +1,154 @@
 import React, { useState, useEffect } from 'react';
+import {
+  collection,
+  doc,
+  getDoc,
+  getDocs,
+  setDoc,
+  addDoc,
+  deleteDoc,
+  serverTimestamp,
+} from 'firebase/firestore';
+import { auth, db } from '../../firebase';
 import MathText from '../components/MathText';
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || 'http://127.0.0.1:8000';
+const GEMINI_API_KEY = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
+const DEFAULT_MODELS = ['gemini-3.8-flash'];
+
+export function getGeminiModels() {
+  const raw = (import.meta.env.VITE_GEMINI_MODELS || import.meta.env.GEMINI_MODELS || '').trim();
+  if (!raw) return DEFAULT_MODELS;
+
+  const parsed = raw
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+
+  return parsed.length > 0 ? parsed : DEFAULT_MODELS;
+}
+
+function parseJsonResponse(rawText = '') {
+  let cleaned = rawText.trim();
+  if (cleaned.startsWith('```')) {
+    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
+  }
+  const startIdx = cleaned.indexOf('{');
+  if (startIdx > 0) {
+    cleaned = cleaned.slice(startIdx);
+  }
+  return JSON.parse(cleaned);
+}
+
+export async function callGeminiJson(prompt) {
+  if (!GEMINI_API_KEY) {
+    throw new Error('VITE_GEMINI_API_KEY is missing in your .env file.');
+  }
+
+  const models = getGeminiModels();
+  const errors = [];
+  let hitBusyStatus = false;
+
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${GEMINI_API_KEY}`;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: prompt }] }],
+            generationConfig: {
+              temperature: 0.7,
+              responseMimeType: 'application/json',
+            },
+          }),
+        });
+
+        if (!res.ok) {
+          const errText = await res.text();
+          errors.push(`[${model}] HTTP ${res.status}: ${errText}`);
+
+          if (res.status === 404) {
+            break;
+          }
+
+          if ([429, 500, 502, 503, 504].includes(res.status)) {
+            hitBusyStatus = true;
+            if (attempt === 0) {
+              await new Promise((r) => setTimeout(r, 1200));
+              continue;
+            }
+          }
+          break;
+        }
+
+        const json = await res.json();
+        const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
+        return { parsed: parseJsonResponse(text), model };
+      } catch (err) {
+        errors.push(`[${model}] ${err.message}`);
+        break;
+      }
+    }
+  }
+
+  const prefix = hitBusyStatus
+    ? 'Online AI models are temporarily busy. Please try again.'
+    : 'Could not reach any configured Gemini model.';
+
+  throw new Error(`${prefix} (${errors.join(' | ')})`);
+}
+
+function slugify(value = '') {
+  return value
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+}
+
+function normalizeExamSections(rawData = {}) {
+  let data = rawData;
+  for (const wrapper of ['exam', 'paper', 'exam_paper', 'data', 'result']) {
+    if (
+      data[wrapper] &&
+      typeof data[wrapper] === 'object' &&
+      !data.section_a &&
+      !data.section_1
+    ) {
+      data = data[wrapper];
+    }
+  }
+
+  const secAKeys = [
+    'section_a',
+    'sectionA',
+    'section_1',
+    'section1',
+    'Section I',
+    'Section A',
+    'mcq',
+    'multiple_choice',
+  ];
+  const secBKeys = [
+    'section_b',
+    'sectionB',
+    'section_2',
+    'section2',
+    'Section II',
+    'Section B',
+    'structured',
+    'structured_questions',
+  ];
+
+  const section_a = secAKeys.map((k) => data[k]).find(Array.isArray) || [];
+  const section_b = secBKeys.map((k) => data[k]).find(Array.isArray) || [];
+
+  return { ...data, section_a, section_b };
+}
 
 export default function ExamPage({ selectedGrade = 'Grade 10' }) {
-  // Curriculum state from backend
+  // Curriculum state from Firestore
   const [curriculumSubjects, setCurriculumSubjects] = useState([]);
   const [loadingCurriculum, setLoadingCurriculum] = useState(false);
 
@@ -37,12 +181,12 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
   const [essayResult, setEssayResult] = useState(null);
   const [sectionBScore, setSectionBScore] = useState(0);
 
-  // Completion & DB submission state
+  // Completion & Firestore submission state
   const [examFinished, setExamFinished] = useState(false);
   const [submittingResult, setSubmittingResult] = useState(false);
   const [submissionReceipt, setSubmissionReceipt] = useState(null);
 
-  // Load KICD subjects, strands, and sub-strands when grade changes
+  // Load KICD subjects, strands, and sub-strands from Firestore when grade changes
   useEffect(() => {
     let cancelled = false;
 
@@ -50,14 +194,23 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
       setLoadingCurriculum(true);
       setErrorMsg('');
       try {
-        const res = await fetch(
-          `${API_BASE}/api/exams/curriculum?grade=${encodeURIComponent(selectedGrade)}`
-        );
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.detail || 'Failed to load curriculum');
+        const gradeId = slugify(selectedGrade) || 'grade_10';
+        const snap = await getDocs(collection(db, 'kicd_curriculum', gradeId, 'subjects'));
         if (cancelled) return;
 
-        const subjects = data.subjects || [];
+        const subjects = snap.docs.map((d) => {
+          const item = d.data();
+          const strands = Array.isArray(item.strands) ? item.strands : [];
+          return {
+            id: d.id,
+            grade: item.grade || selectedGrade,
+            subject: item.subject,
+            icon: item.icon || '📚',
+            color: item.color || '#3b82f6',
+            strands,
+          };
+        });
+
         setCurriculumSubjects(subjects);
 
         if (subjects.length > 0) {
@@ -68,10 +221,14 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
           setActiveSubject(firstSubj.subject);
           setSelectedStrand(firstStrand?.strand || '');
           setSelectedSubstrand(firstSubstrand);
+        } else {
+          setActiveSubject('');
+          setSelectedStrand('');
+          setSelectedSubstrand('');
         }
       } catch (err) {
         if (!cancelled) {
-          setErrorMsg(err.message || 'Could not load KICD curriculum from backend.');
+          setErrorMsg(err.message || 'Could not load KICD curriculum from Firebase.');
         }
       } finally {
         if (!cancelled) setLoadingCurriculum(false);
@@ -92,7 +249,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
       { threshold: 20, label: '📡 Connecting to KNEC Online AI Examiner...' },
       { threshold: 45, label: '📚 Mapping KICD Strand & Sub-strand Outcomes...' },
       { threshold: 72, label: '✍️ Generating Section I & Section II Questions...' },
-      { threshold: 92, label: '🗂️ Writing Temporary Exam JSON & Marking Scheme...' }
+      { threshold: 92, label: '☁️ Saving Active Exam to Firebase Firestore...' },
     ];
 
     const interval = setInterval(() => {
@@ -151,28 +308,126 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
     setEssayResult(null);
 
     try {
-      const formData = new URLSearchParams();
-      formData.append('grade', selectedGrade);
-      formData.append('subject', activeSubject);
-      formData.append('exam_type', examMode);
-      formData.append('strand', selectedStrand);
-      formData.append('substrand', selectedSubstrand);
+      const gradeId = slugify(selectedGrade);
+      const subjectId = slugify(activeSubject);
 
-      const res = await fetch(`${API_BASE}/api/exams/generate-paper`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: formData.toString()
-      });
-
-      const data = await res.json();
-      if (!res.ok) {
-        throw new Error(data.detail || 'Failed to generate exam paper');
+      let allTopics = [];
+      try {
+        const subjSnap = await getDoc(doc(db, 'kicd_curriculum', gradeId, 'subjects', subjectId));
+        if (subjSnap.exists()) {
+          const sData = subjSnap.data();
+          allTopics = (sData.strands || []).flatMap((s) => [
+            s.strand,
+            ...(s.substrands || []),
+          ]);
+        }
+      } catch (topicErr) {
+        console.warn('Could not read topic list from Firestore:', topicErr);
       }
+
+      const isCat = examMode.trim().toUpperCase() === 'CAT';
+      const targetTotal = isCat ? 30 : 100;
+      const secACount = isCat ? 5 : 10;
+      const secBCount = isCat ? 1 : 4;
+      const chosenStrand = selectedStrand.trim() || 'All KICD Strands';
+      const chosenSubstrand = selectedSubstrand.trim() || chosenStrand;
+
+      const scopeRule = isCat
+        ? `This is a TOPIC CAT (30 marks total) strictly testing Strand: "${chosenStrand}" and Sub-strand: "${chosenSubstrand}".`
+        : `This is a FULL EXAM PAPER (100 marks total) for ${selectedGrade} ${activeSubject} across the KICD curriculum, emphasizing Strand "${chosenStrand}" and Sub-strand "${chosenSubstrand}".`;
+
+      const prompt = `
+You are a senior Kenyan examiner setting an authentic KNEC / KICD Senior School exam paper.
+
+Grade: ${selectedGrade}
+Subject: ${activeSubject}
+Exam Type: ${examMode}
+Target Total Marks: ${targetTotal}
+Selected Strand: ${chosenStrand}
+Selected Sub-strand: ${chosenSubstrand}
+
+KICD Curriculum Reference:
+${allTopics.map((t) => `- ${t}`).join('\n') || '- Official KICD syllabus'}
+
+Instructions:
+1. ${scopeRule}
+2. Use authentic KNEC / CBE phrasing, Kenyan contexts where fitting, SI units, and LaTeX math ($...$) where helpful.
+3. Ensure marks across section_a and section_b sum to ${targetTotal}.
+4. section_a must have ${secACount} multiple-choice questions (4 distinct options, answer matching one option, integer marks, step-by-step explanation).
+5. section_b must have ${secBCount} structured/calculation questions (number, integer marks, title, description, marking_scheme).
+
+Respond ONLY with valid JSON:
+{
+  "paper_info": {
+    "council": "KENYA NATIONAL EXAMINATIONS COUNCIL (KNEC)",
+    "tier": "KICD SENIOR SCHOOL / KCBE (${selectedGrade})",
+    "subject": "${activeSubject}",
+    "exam_type": "${examMode}",
+    "strand": "${chosenStrand}",
+    "substrand": "${chosenSubstrand}",
+    "total_marks": ${targetTotal}
+  },
+  "section_a": [
+    {
+      "number": 1,
+      "marks": 2,
+      "question": "string",
+      "options": ["string", "string", "string", "string"],
+      "answer": "string",
+      "explanation": "string"
+    }
+  ],
+  "section_b": [
+    {
+      "number": 1,
+      "marks": 20,
+      "title": "string",
+      "description": "string",
+      "marking_scheme": "string"
+    }
+  ]
+}
+`;
+
+      const { parsed, model } = await callGeminiJson(prompt);
+      const normalized = normalizeExamSections(parsed);
+
+      if (!normalized.section_a.length || !normalized.section_b.length) {
+        throw new Error('AI output did not contain valid section_a and section_b lists.');
+      }
+
+      const examId = `exam_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const computedTotal =
+        normalized.section_a.reduce((acc, q) => acc + (Number(q.marks) || 0), 0) +
+        normalized.section_b.reduce((acc, q) => acc + (Number(q.marks) || 0), 0);
+
+      const paperData = {
+        ...normalized,
+        paper_info: {
+          ...(normalized.paper_info || {}),
+          exam_id: examId,
+          council: 'KENYA NATIONAL EXAMINATIONS COUNCIL (KNEC)',
+          tier: `KICD SENIOR SCHOOL / KCBE (${selectedGrade})`,
+          grade: selectedGrade,
+          subject: activeSubject,
+          exam_type: examMode,
+          strand: chosenStrand,
+          substrand: chosenSubstrand,
+          total_marks: computedTotal > 0 ? computedTotal : targetTotal,
+          source: `online-ai (gemini/${model})`,
+        },
+      };
+
+      await setDoc(doc(db, 'active_exams', examId), {
+        ...paperData,
+        userId: auth.currentUser?.uid || null,
+        created_at: serverTimestamp(),
+      });
 
       setProgress(100);
       setProgressStage('✅ 100% Ready! Launching Examination Paper...');
       setTimeout(() => {
-        setPaper(data);
+        setPaper(paperData);
         setGenerating(false);
       }, 450);
     } catch (err) {
@@ -221,23 +476,39 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
     setErrorMsg('');
 
     try {
-      const formData = new URLSearchParams();
-      formData.append('prompt', currentBQ.description);
-      formData.append('student_answer', essayInput);
-      formData.append('max_marks', String(currentBQ.marks || 10));
-      formData.append('marking_scheme', currentBQ.marking_scheme || '');
+      const evalPrompt = `
+You are a KNEC examiner grading a student's structured response.
 
-      const res = await fetch(`${API_BASE}/api/exams/grade-essay`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: formData.toString()
-      });
+Question:
+${currentBQ.description}
 
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.detail || 'AI grading failed');
+Marking Scheme:
+${currentBQ.marking_scheme || 'Evaluate accuracy, method/working, terminology, and completeness.'}
 
-      setEssayResult(data);
-      setSectionBScore((prev) => prev + (data.awarded_marks || 0));
+Student Response:
+${essayInput}
+
+Maximum Marks: ${currentBQ.marks || 10}
+
+Respond ONLY with valid JSON:
+{
+  "awarded_marks": <integer between 0 and ${currentBQ.marks || 10}>,
+  "max_marks": ${currentBQ.marks || 10},
+  "feedback": "Clear examiner feedback in Markdown explaining marks awarded and areas to improve."
+}
+`;
+
+      const { parsed } = await callGeminiJson(evalPrompt);
+      const maxMarks = currentBQ.marks || 10;
+      const awarded = Math.max(0, Math.min(maxMarks, Number(parsed.awarded_marks) || 0));
+      const resultPayload = {
+        awarded_marks: awarded,
+        max_marks: maxMarks,
+        feedback: parsed.feedback || '',
+      };
+
+      setEssayResult(resultPayload);
+      setSectionBScore((prev) => prev + awarded);
     } catch (err) {
       setErrorMsg(err.message || 'Could not evaluate response via online AI.');
     } finally {
@@ -255,48 +526,47 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
     }
   };
 
-  // Records result in SQLite backend AND deletes temporary JSON file
   const finishAndSubmitExam = async (finalSecA = sectionAScore, finalSecB = sectionBScore) => {
     const finalScore = finalSecA + finalSecB;
     setExamFinished(true);
     setSubmittingResult(true);
 
+    const examId = paper?.paper_info?.exam_id || `exam_${Date.now()}`;
+    const percentage =
+      totalPossibleMarks > 0 ? Math.round((finalScore / totalPossibleMarks) * 1000) / 10 : 0;
+    const xpEarned = Math.max(10, finalScore * 3);
+
     try {
-      const formData = new URLSearchParams();
-      formData.append('exam_id', paper?.paper_info?.exam_id || `exam_${Date.now()}`);
-      formData.append('grade', selectedGrade);
-      formData.append('subject', activeSubject);
-      formData.append('exam_type', examMode);
-      formData.append('strand', selectedStrand);
-      formData.append('substrand', selectedSubstrand);
-      formData.append('score', String(finalScore));
-      formData.append('total_marks', String(totalPossibleMarks));
-
-      const res = await fetch(`${API_BASE}/api/exams/submit-paper`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-        body: formData.toString()
-      });
-
-      const receipt = await res.json();
-      if (res.ok) {
-        setSubmissionReceipt(receipt);
-      }
-
-      // Also sync localStorage dashboard history
-      const history = JSON.parse(localStorage.getItem('learnmate_exam_history') || '[]');
-      history.push({
+      await addDoc(collection(db, 'exam_results'), {
+        userId: auth.currentUser?.uid || null,
+        exam_id: examId,
         grade: selectedGrade,
         subject: activeSubject,
-        topic: selectedSubstrand || selectedStrand,
-        mode: examMode,
+        exam_type: examMode,
+        strand: selectedStrand,
+        substrand: selectedSubstrand,
         score: finalScore,
-        total: totalPossibleMarks,
-        timestamp: new Date().toISOString()
+        total_marks: totalPossibleMarks,
+        percentage,
+        xp_earned: xpEarned,
+        submitted_at: serverTimestamp(),
       });
-      localStorage.setItem('learnmate_exam_history', JSON.stringify(history));
+
+      let tempDeleted = false;
+      if (paper?.paper_info?.exam_id) {
+        await deleteDoc(doc(db, 'active_exams', paper.paper_info.exam_id));
+        tempDeleted = true;
+      }
+
+      setSubmissionReceipt({
+        status: 'recorded',
+        exam_id: examId,
+        percentage,
+        xp_earned: xpEarned,
+        temp_json_deleted: tempDeleted,
+      });
     } catch (e) {
-      console.error('Could not record exam submission:', e);
+      console.error('Could not record exam submission in Firestore:', e);
     } finally {
       setSubmittingResult(false);
     }
@@ -391,7 +661,8 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
             Configure Your Assessment Paper
           </h2>
           <p className="text-light opacity-75 mb-3">
-            Select your exam tier, subject, curriculum strand, and specific sub-strand below, then click <strong>Generate Exam</strong>.
+            Select your exam tier, subject, curriculum strand, and specific sub-strand below, then click{' '}
+            <strong>Generate Exam</strong>.
           </p>
 
           <div className="gold-divider mb-4" />
@@ -408,14 +679,14 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
                     id: 'CAT',
                     title: '📝 Continuous Assessment Test (CAT)',
                     marks: '30 Marks',
-                    desc: 'Focused assessment targeting your selected sub-strand'
+                    desc: 'Focused assessment targeting your selected sub-strand',
                   },
                   {
                     id: 'FULL EXAM',
                     title: '🏆 Full KNEC Examination Paper',
                     marks: '100 Marks',
-                    desc: 'Comprehensive Section I & Section II paper across the curriculum'
-                  }
+                    desc: 'Comprehensive Section I & Section II paper across the curriculum',
+                  },
                 ].map((item) => (
                   <div className="col-md-6" key={item.id}>
                     <div
@@ -519,7 +790,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
                 className="p-4 rounded-4 mt-3"
                 style={{
                   background: 'rgba(15, 23, 42, 0.9)',
-                  border: '2px solid #38bdf8'
+                  border: '2px solid #38bdf8',
                 }}
               >
                 <div className="d-flex justify-content-between align-items-center mb-2">
@@ -536,7 +807,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
                     style={{
                       width: `${progress}%`,
                       background: 'linear-gradient(90deg, #facc15 0%, #ec4899 50%, #38bdf8 100%)',
-                      transition: 'width 0.35s ease'
+                      transition: 'width 0.35s ease',
                     }}
                     aria-valuenow={progress}
                     aria-valuemin={0}
@@ -549,7 +820,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
             ) : (
               <div className="d-flex flex-wrap justify-content-between align-items-center gap-3 pt-2">
                 <small className="text-light opacity-75">
-                  💾 Questions are cached temporarily as JSON during your attempt and recorded in your database upon submission.
+                  ☁️ Active papers are stored temporarily in Firestore during your attempt and recorded in your results on submission.
                 </small>
                 <button
                   type="submit"
@@ -557,7 +828,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
                   disabled={!activeSubject || loadingCurriculum}
                   style={{
                     background: 'linear-gradient(90deg, #facc15 0%, #38bdf8 100%)',
-                    border: '2px solid #fff'
+                    border: '2px solid #fff',
                   }}
                 >
                   ⚡ Generate {examMode} Paper
@@ -576,7 +847,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
             className="p-4 rounded-4 mb-4 text-white shadow-lg d-flex flex-wrap justify-content-between align-items-center gap-3"
             style={{
               background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 60%, #4338ca 100%)',
-              border: '2px solid #facc15'
+              border: '2px solid #facc15',
             }}
           >
             <div>
@@ -641,13 +912,17 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
             </div>
           </div>
 
-          {/* EXAM COMPLETION & DATABASE RECEIPT */}
+          {/* EXAM COMPLETION & FIRESTORE RECEIPT */}
           {examFinished ? (
             <div className="glass-panel p-5 rounded-4 text-center shadow-lg">
               <span className="display-2 d-block mb-3">🏆</span>
               <h2 className="fw-bold font-fun text-dark mb-2">Examination Submitted & Recorded!</h2>
               <p className="fs-4 text-dark mb-3">
-                Final Score: <strong>{totalEarnedMarks} / {totalPossibleMarks} Marks</strong> (
+                Final Score:{' '}
+                <strong>
+                  {totalEarnedMarks} / {totalPossibleMarks} Marks
+                </strong>{' '}
+                (
                 {totalPossibleMarks > 0
                   ? Math.round((totalEarnedMarks / totalPossibleMarks) * 100)
                   : 0}
@@ -656,7 +931,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
 
               {submittingResult ? (
                 <p className="text-primary fw-bold">
-                  💾 Recording marks to database & cleaning up temporary question file...
+                  ☁️ Recording marks to Firestore & cleaning up active exam document...
                 </p>
               ) : submissionReceipt ? (
                 <div
@@ -664,18 +939,18 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
                   style={{
                     maxWidth: '520px',
                     backgroundColor: '#ecfdf5',
-                    border: '2px solid #10b981'
+                    border: '2px solid #10b981',
                   }}
                 >
                   <div className="fw-bold text-success mb-1">
-                    ✅ Saved to LearnMate SQLite Database (`exam_results`)
+                    ✅ Saved to Firebase Firestore (`exam_results`)
                   </div>
                   <div className="small text-dark">
                     • <strong>Exam ID:</strong> {submissionReceipt.exam_id}
                     <br />• <strong>XP Earned:</strong> +{submissionReceipt.xp_earned} XP
-                    <br />• <strong>Temporary JSON File:</strong>{' '}
+                    <br />• <strong>Active Exam Doc:</strong>{' '}
                     {submissionReceipt.temp_json_deleted
-                      ? 'Deleted from server after submission 🧹'
+                      ? 'Deleted from `active_exams` after submission 🧹'
                       : 'Cleaned up'}
                   </div>
                 </div>
@@ -728,7 +1003,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
                       className={`btn ${cardStyle} text-start rounded-4 p-3 shadow-sm d-flex align-items-center gap-3 fs-5 border`}
                       style={{
                         transition: 'all 0.15s ease',
-                        cursor: isAnswered ? 'default' : 'pointer'
+                        cursor: isAnswered ? 'default' : 'pointer',
                       }}
                     >
                       <span className="badge bg-dark rounded-circle p-2 px-3 fw-bold">
@@ -817,8 +1092,8 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
                     >
                       <div className="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
                         <h4 className="fw-bold text-success mb-0">
-                          🏅 Examiner Score: {essayResult.awarded_marks} /{' '}
-                          {essayResult.max_marks} Marks
+                          🏅 Examiner Score: {essayResult.awarded_marks} / {essayResult.max_marks}{' '}
+                          Marks
                         </h4>
                         <button
                           onClick={handleNextSectionB}

@@ -1,16 +1,85 @@
 import React, { useState } from 'react';
+import {
+  createUserWithEmailAndPassword,
+  signInWithEmailAndPassword,
+  signInWithPopup,
+  updateProfile,
+} from 'firebase/auth';
+import { doc, getDoc, setDoc, serverTimestamp } from 'firebase/firestore';
+import { auth, db, googleProvider } from '../../firebase';
 
 const AVATARS = ['🦁', '🦅', '🐆', '🐘', '🦉', '🚀', '⚡', '🧠'];
 
-export default function AuthCard({ onAuthSuccess, apiBase = 'http://127.0.0.1:8000' }) {
+export default function AuthCard({ onAuthSuccess }) {
   const [mode, setMode] = useState('login'); // 'login' | 'register'
-  const [username, setUsername] = useState('');
+  const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
   const [grade, setGrade] = useState('Grade 10');
   const [avatar, setAvatar] = useState('🦁');
   const [loading, setLoading] = useState(false);
+  const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const buildOrFetchProfile = async (firebaseUser, overrides = {}) => {
+    const userRef = doc(db, 'users', firebaseUser.uid);
+    const snap = await getDoc(userRef);
+
+    if (snap.exists()) {
+      const existing = snap.data();
+      const profile = {
+        uid: firebaseUser.uid,
+        email: firebaseUser.email || '',
+        display_name: overrides.displayName || existing.display_name || firebaseUser.displayName || 'Scholar',
+        grade: overrides.grade || existing.grade || 'Grade 10',
+        avatar: overrides.avatar || existing.avatar || '🦁',
+        xp: existing.xp ?? 150,
+        streak: existing.streak ?? 1,
+      };
+      await setDoc(
+        userRef,
+        {
+          display_name: profile.display_name,
+          grade: profile.grade,
+          avatar: profile.avatar,
+          last_login: serverTimestamp(),
+        },
+        { merge: true }
+      );
+      return profile;
+    }
+
+    const fallbackName =
+      overrides.displayName ||
+      firebaseUser.displayName ||
+      (firebaseUser.email ? firebaseUser.email.split('@')[0] : 'Scholar');
+
+    const newProfile = {
+      uid: firebaseUser.uid,
+      email: firebaseUser.email || '',
+      display_name: fallbackName,
+      grade: overrides.grade || grade || 'Grade 10',
+      avatar: overrides.avatar || avatar || '🦁',
+      xp: 150,
+      streak: 1,
+      created_at: serverTimestamp(),
+      last_login: serverTimestamp(),
+    };
+
+    await setDoc(userRef, newProfile);
+    return newProfile;
+  };
+
+  const formatAuthError = (err) => {
+    const code = err?.code || '';
+    if (code === 'auth/email-already-in-use') return 'That email is already registered. Try logging in instead.';
+    if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+      return 'Invalid email or password.';
+    }
+    if (code === 'auth/weak-password') return 'Password should be at least 6 characters.';
+    if (code === 'auth/popup-closed-by-user') return 'Google sign-in popup was closed before finishing.';
+    return err?.message || 'Authentication failed.';
+  };
 
   const handleSubmit = async (e) => {
     e.preventDefault();
@@ -18,42 +87,51 @@ export default function AuthCard({ onAuthSuccess, apiBase = 'http://127.0.0.1:80
     setLoading(true);
 
     try {
-      const formData = new FormData();
-      formData.append('username', username.trim().toLowerCase());
-      formData.append('password', password);
+      const cleanEmail = email.trim().toLowerCase();
+      let cred;
 
-      let endpoint = '/api/auth/login';
       if (mode === 'register') {
-        endpoint = '/api/auth/register';
-        formData.append('display_name', displayName.trim() || username);
-        formData.append('grade', grade);
-        formData.append('avatar', avatar);
+        cred = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+        const cleanName = displayName.trim() || cleanEmail.split('@')[0];
+        await updateProfile(cred.user, { displayName: cleanName });
+      } else {
+        cred = await signInWithEmailAndPassword(auth, cleanEmail, password);
       }
 
-      const res = await fetch(`${apiBase}${endpoint}`, {
-        method: 'POST',
-        body: formData,
+      const profile = await buildOrFetchProfile(cred.user, {
+        displayName: mode === 'register' ? displayName.trim() : undefined,
+        grade: mode === 'register' ? grade : undefined,
+        avatar: mode === 'register' ? avatar : undefined,
       });
 
-      let data;
-      try {
-        data = await res.json();
-      } catch (parseErr) {
-        throw new Error(`Server returned invalid response (Status ${res.status})`);
-      }
-
-      if (!res.ok) {
-        throw new Error(data.detail || 'Authentication failed');
-      }
-
-      // Persist user in localStorage so next visit remembers the player & grade
-      localStorage.setItem('learnmate_user', JSON.stringify(data.user));
-      onAuthSuccess(data.user);
+      localStorage.setItem('learnmate_user', JSON.stringify(profile));
+      onAuthSuccess(profile);
     } catch (err) {
-      console.error('Auth error:', err);
-      setError(err.message === 'Failed to fetch' ? 'Cannot connect to backend server at ' + apiBase : err.message);
+      console.error('Email/Password auth error:', err);
+      setError(formatAuthError(err));
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    setError('');
+    setGoogleLoading(true);
+
+    try {
+      const cred = await signInWithPopup(auth, googleProvider);
+      const profile = await buildOrFetchProfile(cred.user, {
+        grade: mode === 'register' ? grade : undefined,
+        avatar: mode === 'register' ? avatar : undefined,
+      });
+
+      localStorage.setItem('learnmate_user', JSON.stringify(profile));
+      onAuthSuccess(profile);
+    } catch (err) {
+      console.error('Google sign-in error:', err);
+      setError(formatAuthError(err));
+    } finally {
+      setGoogleLoading(false);
     }
   };
 
@@ -81,7 +159,7 @@ export default function AuthCard({ onAuthSuccess, apiBase = 'http://127.0.0.1:80
           </h2>
           <p className="small text-light opacity-75 mb-0">
             {mode === 'login'
-              ? 'Enter your player handle to resume your quest & XP streak.'
+              ? 'Sign in with email or Google to resume your quest & XP streak.'
               : 'Pick your avatar and Senior School grade to unlock your subjects!'}
           </p>
         </div>
@@ -89,7 +167,10 @@ export default function AuthCard({ onAuthSuccess, apiBase = 'http://127.0.0.1:80
         {/* Mode Switcher Tabs */}
         <div
           className="d-flex p-1 rounded-pill mb-4"
-          style={{ backgroundColor: 'rgba(15, 23, 42, 0.65)', border: '1px solid rgba(255,255,255,0.15)' }}
+          style={{
+            backgroundColor: 'rgba(15, 23, 42, 0.65)',
+            border: '1px solid rgba(255,255,255,0.15)',
+          }}
         >
           <button
             type="button"
@@ -172,8 +253,8 @@ export default function AuthCard({ onAuthSuccess, apiBase = 'http://127.0.0.1:80
                 <div className="row g-2">
                   {[
                     { g: 'Grade 10', count: '13 Subjects' },
-                    { g: 'Grade 11', count: '17 Subjects' },
-                    { g: 'Grade 12', count: '15 Subjects' },
+                    { g: 'Grade 11', count: '13 Subjects' },
+                    { g: 'Grade 12', count: '13 Subjects' },
                   ].map(({ g, count }) => (
                     <div className="col-4" key={g}>
                       <button
@@ -196,35 +277,36 @@ export default function AuthCard({ onAuthSuccess, apiBase = 'http://127.0.0.1:80
             </>
           )}
 
-          {/* Username */}
+          {/* Email */}
           <div>
-            <label className="form-label small fw-bold text-warning mb-1">PLAYER HANDLE (USERNAME)</label>
+            <label className="form-label small fw-bold text-warning mb-1">EMAIL ADDRESS</label>
             <input
-              type="text"
+              type="email"
               className="form-control rounded-3 bg-dark text-white border-secondary"
-              placeholder="e.g. scholar_ke"
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
+              placeholder="e.g. scholar@example.com"
+              value={email}
+              onChange={(e) => setEmail(e.target.value)}
               required
             />
           </div>
 
           {/* Password */}
           <div>
-            <label className="form-label small fw-bold text-warning mb-1">SECRET PASSCODE</label>
+            <label className="form-label small fw-bold text-warning mb-1">PASSWORD</label>
             <input
               type="password"
               className="form-control rounded-3 bg-dark text-white border-secondary"
               placeholder="••••••"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
+              minLength={6}
               required
             />
           </div>
 
           <button
             type="submit"
-            disabled={loading}
+            disabled={loading || googleLoading}
             className="btn btn-lg rounded-pill fw-bold mt-2 text-dark"
             style={{
               background: 'linear-gradient(90deg, #facc15 0%, #fb923c 100%)',
@@ -232,12 +314,30 @@ export default function AuthCard({ onAuthSuccess, apiBase = 'http://127.0.0.1:80
             }}
           >
             {loading
-              ? '⏳ Loading Quest...'
+              ? '⏳ Connecting to Firebase...'
               : mode === 'login'
               ? '🚀 Enter Arena'
               : `⚔️ Start ${grade} Quest (+150 XP)`}
           </button>
         </form>
+
+        {/* Divider */}
+        <div className="d-flex align-items-center my-3">
+          <hr className="flex-grow-1 border-secondary opacity-50 my-0" />
+          <span className="px-3 small text-light opacity-75 fw-bold">OR</span>
+          <hr className="flex-grow-1 border-secondary opacity-50 my-0" />
+        </div>
+
+        {/* Google Sign-In Button */}
+        <button
+          type="button"
+          onClick={handleGoogleSignIn}
+          disabled={loading || googleLoading}
+          className="btn btn-light w-100 rounded-pill py-2 fw-bold text-dark d-flex align-items-center justify-content-center gap-2 shadow-sm"
+        >
+          <span>🌐</span>
+          <span>{googleLoading ? 'Signing in with Google...' : 'Continue with Google'}</span>
+        </button>
       </div>
     </div>
   );

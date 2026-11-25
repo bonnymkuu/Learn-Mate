@@ -13,8 +13,11 @@
     "vite": "^8.3.6"
   },
   "dependencies": {
+    "@google-cloud/firestore": "^9.4.1",
     "bootstrap": "^5.3.9",
     "chart.js": "^4.6.1",
+    "firebase": "^13.4.0",
+    "firebase-admin": "^14.5.1",
     "katex": "^0.19.1",
     "react": "^19.3.1",
     "react-chartjs-2": "^5.3.1",
