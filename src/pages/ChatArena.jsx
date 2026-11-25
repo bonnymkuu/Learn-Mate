@@ -17,16 +17,16 @@ import { auth, db } from '../../firebase';
 import MathText from '../components/MathText';
 
 const GEMINI_API_KEY = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
-
-function getGeminiModels() {
-  const raw = (import.meta.env.VITE_GEMINI_MODELS || import.meta.env.GEMINI_MODELS || '').trim();
-  if (!raw) return ['gemini-3.8-flash'];
-  const list = raw
-    .split(',')
-    .map((m) => m.trim())
-    .filter(Boolean);
-  return list.length > 0 ? list : ['gemini-3.8-flash'];
-}
+const GROQ_API_KEY = (
+  import.meta.env.VITE_GROQ_API_KEY ||
+  import.meta.env.GROQ_API_KEY ||
+  ''
+).trim();
+const GROQ_MODEL = (
+  import.meta.env.VITE_GROQ_MODEL ||
+  import.meta.env.GROQ_MODEL ||
+  'llama-3.3-70b-versatile'
+).trim();
 
 function slugify(value = '') {
   return value
@@ -45,7 +45,17 @@ function formatMessageTime(ts) {
   return dateObj.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-async function requestModelWithRetry(model, body, maxAttempts = 3) {
+function getGeminiModels() {
+  const raw = (import.meta.env.VITE_GEMINI_MODELS || import.meta.env.GEMINI_MODELS || '').trim();
+  if (!raw) return ['gemini-3.8-flash'];
+  const list = raw
+    .split(',')
+    .map((m) => m.trim())
+    .filter(Boolean);
+  return list.length > 0 ? list : ['gemini-3.8-flash'];
+}
+
+async function requestGeminiModelWithRetry(model, body, maxAttempts = 2) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${GEMINI_API_KEY}`;
   let lastErr = '';
 
@@ -61,11 +71,11 @@ async function requestModelWithRetry(model, body, maxAttempts = 3) {
         const data = await res.json();
         const reply = data?.candidates?.[0]?.content?.parts?.[0]?.text?.trim();
         if (reply) return { reply };
-        return { error: `[${model}] Empty response`, retryable: false };
+        return { error: `[gemini/${model}] Empty response`, retryable: false };
       }
 
       const errBody = await res.text();
-      lastErr = `[${model}] HTTP ${res.status}: ${errBody}`;
+      lastErr = `[gemini/${model}] HTTP ${res.status}: ${errBody}`;
 
       if (res.status === 404 || res.status === 400) {
         return { error: lastErr, retryable: false };
@@ -73,7 +83,7 @@ async function requestModelWithRetry(model, body, maxAttempts = 3) {
 
       if ([429, 500, 502, 503, 504].includes(res.status)) {
         if (attempt < maxAttempts - 1) {
-          const delayMs = 1500 * Math.pow(2, attempt); // 1.5s, 3s
+          const delayMs = 1500 * Math.pow(2, attempt);
           await new Promise((r) => setTimeout(r, delayMs));
           continue;
         }
@@ -82,7 +92,7 @@ async function requestModelWithRetry(model, body, maxAttempts = 3) {
 
       return { error: lastErr, retryable: false };
     } catch (err) {
-      lastErr = `[${model}] ${err.message}`;
+      lastErr = `[gemini/${model}] ${err.message}`;
       if (attempt < maxAttempts - 1) {
         await new Promise((r) => setTimeout(r, 1500));
         continue;
@@ -94,17 +104,52 @@ async function requestModelWithRetry(model, body, maxAttempts = 3) {
   return { error: lastErr, retryable: true };
 }
 
-async function generateTutorReply({ promptText, grade, subject, topic, history = [] }) {
-  if (!GEMINI_API_KEY) {
-    throw new Error('VITE_GEMINI_API_KEY is missing in your .env file.');
+async function callGroqChat({ systemInstruction, validHistory, cleanPrompt }) {
+  if (!GROQ_API_KEY) {
+    throw new Error('Groq API key is not configured (VITE_GROQ_API_KEY).');
   }
 
+  const messages = [
+    { role: 'system', content: systemInstruction },
+    ...validHistory.map((m) => ({
+      role: m.role === 'model' ? 'assistant' : 'user',
+      content: m.parts[0].text,
+    })),
+    { role: 'user', content: cleanPrompt },
+  ];
+
+  const res = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `Bearer ${GROQ_API_KEY}`,
+    },
+    body: JSON.stringify({
+      model: GROQ_MODEL,
+      messages,
+      temperature: 0.65,
+    }),
+  });
+
+  if (!res.ok) {
+    const errBody = await res.text();
+    throw new Error(`[groq/${GROQ_MODEL}] HTTP ${res.status}: ${errBody}`);
+  }
+
+  const data = await res.json();
+  const reply = data?.choices?.[0]?.message?.content?.trim();
+  if (!reply) {
+    throw new Error(`[groq/${GROQ_MODEL}] Empty response`);
+  }
+  return reply;
+}
+
+async function generateTutorReply({ promptText, grade, subject, topic, history = [] }) {
   const cleanPrompt = String(promptText || '').trim();
   if (!cleanPrompt) {
     throw new Error('Cannot send an empty message.');
   }
 
-  const models = getGeminiModels();
   const errors = [];
   let hitBusy = false;
 
@@ -118,46 +163,55 @@ async function generateTutorReply({ promptText, grade, subject, topic, history =
       parts: [{ text: m.content.trim() }],
     }));
 
-  const fullBody = {
-    systemInstruction: { parts: [{ text: systemInstruction }] },
-    contents: [...validHistory, { role: 'user', parts: [{ text: cleanPrompt }] }],
-    generationConfig: { temperature: 0.65 },
-  };
-
-  // Pass 1: Try models with recent context
-  for (const model of models) {
-    const res = await requestModelWithRetry(model, fullBody, 2);
-    if (res.reply) return res.reply;
-    if (res.retryable) hitBusy = true;
-    errors.push(res.error);
-  }
-
-  // Pass 2: If all models returned 503/busy, retry once with a compact single-turn payload
-  if (hitBusy) {
-    const compactBody = {
-      contents: [
-        {
-          role: 'user',
-          parts: [
-            {
-              text: `${systemInstruction}\n\nStudent Question: ${cleanPrompt}`,
-            },
-          ],
-        },
-      ],
+  // 1. Try Gemini models first
+  if (GEMINI_API_KEY) {
+    const models = getGeminiModels();
+    const fullBody = {
+      systemInstruction: { parts: [{ text: systemInstruction }] },
+      contents: [...validHistory, { role: 'user', parts: [{ text: cleanPrompt }] }],
       generationConfig: { temperature: 0.65 },
     };
 
     for (const model of models) {
-      const res = await requestModelWithRetry(model, compactBody, 1);
+      const res = await requestGeminiModelWithRetry(model, fullBody, 2);
       if (res.reply) return res.reply;
-      errors.push(`${res.error} (compact retry)`);
+      if (res.retryable) hitBusy = true;
+      errors.push(res.error);
+    }
+
+    if (hitBusy) {
+      const compactBody = {
+        contents: [
+          {
+            role: 'user',
+            parts: [{ text: `${systemInstruction}\n\nStudent Question: ${cleanPrompt}` }],
+          },
+        ],
+        generationConfig: { temperature: 0.65 },
+      };
+
+      for (const model of models) {
+        const res = await requestGeminiModelWithRetry(model, compactBody, 1);
+        if (res.reply) return res.reply;
+        errors.push(`${res.error} (compact retry)`);
+      }
+    }
+  } else {
+    errors.push('VITE_GEMINI_API_KEY is missing');
+  }
+
+  // 2. Fall back to Groq when Gemini fails
+  if (GROQ_API_KEY) {
+    try {
+      return await callGroqChat({ systemInstruction, validHistory, cleanPrompt });
+    } catch (groqErr) {
+      errors.push(groqErr.message);
     }
   }
 
   const prefix = hitBusy
     ? 'Online AI models are experiencing high traffic right now. Please wait a few seconds and try again.'
-    : 'Could not reach any configured Gemini model.';
+    : 'Could not reach any configured AI model.';
 
   throw new Error(`${prefix} (${errors.join(' | ')})`);
 }
