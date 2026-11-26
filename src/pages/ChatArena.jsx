@@ -55,6 +55,14 @@ function getGeminiModels() {
   return list.length > 0 ? list : ['gemini-3.8-flash'];
 }
 
+function buildTutorSystemInstruction({ grade, subject, topic }) {
+  return `You are LearnMate AI, an encouraging KICD Senior School tutor in Kenya assisting a ${grade} student in ${subject} (Topic/Sub-strand: ${topic || 'General'}).
+- Explain concepts clearly step-by-step using Kenyan/real-world examples where helpful.
+- Use relevant emojis naturally throughout your explanation to keep it engaging and scannable.
+- Whenever a comparison, summary breakdown, flow, geometry/circuit/cell/process structure, or visual diagram would help, include a clean ASCII table or ASCII diagram inside a fenced code block (\`\`\`).
+- Format mathematical expressions cleanly using LaTeX ($...$ or $$...$$).`;
+}
+
 async function requestGeminiModelWithRetry(model, body, maxAttempts = 2) {
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${GEMINI_API_KEY}`;
   let lastErr = '';
@@ -153,7 +161,7 @@ async function generateTutorReply({ promptText, grade, subject, topic, history =
   const errors = [];
   let hitBusy = false;
 
-  const systemInstruction = `You are LearnMate AI, an encouraging KICD Senior School tutor in Kenya assisting a ${grade} student in ${subject} (Topic/Sub-strand: ${topic || 'General'}). Explain concepts clearly step-by-step, use Kenyan/real-world examples where helpful, and format mathematical expressions cleanly using LaTeX ($...$ or $$...$$).`;
+  const systemInstruction = buildTutorSystemInstruction({ grade, subject, topic });
 
   const validHistory = history
     .filter((m) => m && typeof m.content === 'string' && m.content.trim().length > 0)
@@ -631,22 +639,12 @@ export default function ChatArena({
           line-height: 1.6;
         }
 
-        .user-chat-card {
-          background: linear-gradient(135deg, #1d4ed8 0%, #4338ca 65%, #6d28d9 100%);
-          color: #ffffff;
-          border: 1.5px solid rgba(147, 197, 253, 0.55);
-          border-bottom-right-radius: 6px !important;
-          box-shadow: 0 10px 24px rgba(29, 78, 216, 0.28);
+        .chat-thread-surface {
+          background: transparent !important;
+          box-shadow: none !important;
+          border: none !important;
         }
 
-        .ai-chat-card {
-          background: rgba(255, 255, 255, 0.96);
-          color: #0f172a;
-          border: 1.5px solid rgba(236, 72, 153, 0.35);
-          border-bottom-left-radius: 6px !important;
-          box-shadow: 0 10px 24px rgba(15, 23, 42, 0.14);
-        }
-                  
         .wa-msg-row {
           display: flex;
           align-items: flex-start;
@@ -709,11 +707,11 @@ export default function ChatArena({
         }
 
         .wa-bubble-ai {
-          background: rgba(255, 255, 255, 0.97);
+          background: rgba(255, 255, 255, 0.96);
           color: #0f172a;
           border-radius: 2px 18px 18px 18px;
           border: 1px solid rgba(236, 72, 153, 0.35);
-          box-shadow: 0 8px 20px rgba(15, 23, 42, 0.12);
+          box-shadow: 0 8px 20px rgba(15, 23, 42, 0.14);
         }
 
         .wa-bubble-ai::before {
@@ -723,7 +721,7 @@ export default function ChatArena({
           left: -8px;
           width: 0;
           height: 0;
-          border-top: 10px solid rgba(255, 255, 255, 0.97);
+          border-top: 10px solid rgba(255, 255, 255, 0.96);
           border-left: 9px solid transparent;
         }
 
@@ -786,6 +784,12 @@ export default function ChatArena({
         }
 
         @media (max-width: 767.98px) {
+          .chat-arena-root {
+            padding-bottom: 84px;
+          }
+          .chat-thread-surface {
+            padding: 8px 4px !important;
+          }
           .wa-bubble-wrap {
             max-width: 85%;
             min-width: 185px;
@@ -795,55 +799,6 @@ export default function ChatArena({
             width: 30px;
             height: 30px;
             font-size: 0.92rem;
-          }
-        }
-
-        .msg-action-icon-btn {
-          border: none;
-          background: rgba(255, 255, 255, 0.14);
-          color: inherit;
-          border-radius: 999px;
-          padding: 3px 8px;
-          font-size: 0.78rem;
-          cursor: pointer;
-          transition: transform 0.12s ease, background 0.15s ease;
-        }
-        .ai-chat-card .msg-action-icon-btn {
-          background: #f1f5f9;
-          color: #1e293b;
-        }
-        .msg-action-icon-btn:hover {
-          transform: scale(1.06);
-          background: rgba(250, 204, 21, 0.35);
-        }
-
-        .ai-utility-btn {
-          font-size: 0.78rem;
-          padding: 4px 10px;
-          border-radius: 999px;
-          font-weight: 700;
-          border: 1px solid #cbd5e1;
-          background: #f8fafc;
-          color: #0f172a;
-          transition: all 0.15s ease;
-        }
-        .ai-utility-btn:hover, .ai-utility-btn.active {
-          background: #0f172a;
-          color: #facc15;
-          border-color: #0f172a;
-        }
-
-        /* Mobile: full width, no cramped inner scroll, floating compact bottom bar */
-        @media (max-width: 767.98px) {
-          .chat-arena-root {
-            padding-bottom: 84px;
-          }
-          .chat-thread-surface {
-            padding: 12px !important;
-            border-radius: 18px !important;
-          }
-          .chat-bubble-col {
-            max-width: 94% !important;
           }
           .floating-mobile-composer {
             position: fixed;
@@ -870,7 +825,14 @@ export default function ChatArena({
       `}</style>
 
       {/* Top Controls Bar */}
-      <div className="glass-panel p-3 p-md-4 rounded-4 mb-3 text-white" style={{ background: 'rgba(15, 23, 42, 0.86)' }}>
+      <div
+        className="p-3 p-md-4 rounded-4 mb-3 text-white"
+        style={{
+          background: 'rgba(15, 23, 42, 0.78)',
+          backdropFilter: 'blur(10px)',
+          border: '1px solid rgba(255, 255, 255, 0.14)',
+        }}
+      >
         <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
           <div>
             <span className="badge bg-warning text-dark rounded-pill fw-bold me-2">
@@ -960,23 +922,20 @@ export default function ChatArena({
         </div>
       )}
 
-      {/* Auto-Expanding Chat Thread (No Fixed Height) */}
-      <div
-        className="chat-thread-surface glass-panel p-3 p-md-4 rounded-4 mb-3 w-100"
-        style={{ background: 'rgba(241, 245, 249, 0.92)' }}
-      >
+      {/* Auto-Expanding Chat Thread (No Gray Background) */}
+      <div className="chat-thread-surface p-2 p-md-3 mb-3 w-100">
         {loadingMessages ? (
-          <div className="text-center py-5 text-muted">
-            <div className="spinner-border spinner-border-sm text-primary me-2" />
+          <div className="text-center py-5 text-white">
+            <div className="spinner-border spinner-border-sm text-info me-2" />
             Loading saved conversation...
           </div>
         ) : messages.length === 0 ? (
-          <div className="text-center py-5 px-3 text-muted">
+          <div className="text-center py-5 px-3 text-white">
             <div className="fs-1 mb-2">🎓</div>
-            <h5 className="fw-bold text-dark mb-1">
+            <h5 className="fw-bold mb-1">
               Ask anything in {subject} ({selectedGrade})
             </h5>
-            <p className="small mb-0">
+            <p className="small opacity-75 mb-0">
               Your messages and AI explanations are saved directly to your Firebase account.
             </p>
           </div>

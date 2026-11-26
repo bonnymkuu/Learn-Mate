@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   createUserWithEmailAndPassword,
   signInWithEmailAndPassword,
@@ -10,16 +10,42 @@ import { auth, db, googleProvider } from '../../firebase';
 
 const AVATARS = ['🦁', '🦅', '🐆', '🐘', '🦉', '🚀', '⚡', '🧠'];
 
+const COUNTRY_CONFIG = {
+  Kenya: {
+    code: 'KE',
+    flag: '🇰🇪',
+    curriculum: 'CBC',
+    label: 'Kenya (CBC)',
+    grades: ['Grade 10', 'Grade 11', 'Grade 12'],
+  },
+  'South Africa': {
+    code: 'ZA',
+    flag: '🇿🇦',
+    curriculum: 'CAPS',
+    label: 'South Africa (CAPS)',
+    grades: ['Grade 7', 'Grade 8', 'Grade 9', 'Grade 10', 'Grade 11', 'Grade 12'],
+  },
+};
+
 export default function AuthCard({ onAuthSuccess }) {
   const [mode, setMode] = useState('login'); // 'login' | 'register'
   const [email, setEmail] = useState('');
   const [displayName, setDisplayName] = useState('');
   const [password, setPassword] = useState('');
+  const [country, setCountry] = useState('Kenya');
   const [grade, setGrade] = useState('Grade 10');
   const [avatar, setAvatar] = useState('🦁');
   const [loading, setLoading] = useState(false);
   const [googleLoading, setGoogleLoading] = useState(false);
   const [error, setError] = useState('');
+
+  const availableGrades = COUNTRY_CONFIG[country]?.grades || ['Grade 10', 'Grade 11', 'Grade 12'];
+
+  useEffect(() => {
+    if (!availableGrades.includes(grade)) {
+      setGrade(availableGrades[0]);
+    }
+  }, [country, availableGrades, grade]);
 
   const buildOrFetchProfile = async (firebaseUser, overrides = {}) => {
     const userRef = doc(db, 'users', firebaseUser.uid);
@@ -27,19 +53,39 @@ export default function AuthCard({ onAuthSuccess }) {
 
     if (snap.exists()) {
       const existing = snap.data();
+      const resolvedCountry =
+        overrides.country || existing.country || (existing.curriculum === 'CAPS' ? 'South Africa' : 'Kenya');
+      const resolvedCurriculum =
+        COUNTRY_CONFIG[resolvedCountry]?.curriculum ||
+        overrides.curriculum ||
+        existing.curriculum ||
+        'CBC';
+      const countryGrades = COUNTRY_CONFIG[resolvedCountry]?.grades || ['Grade 10', 'Grade 11', 'Grade 12'];
+      const candidateGrade = overrides.grade || existing.grade || countryGrades[0];
+      const resolvedGrade = countryGrades.includes(candidateGrade) ? candidateGrade : countryGrades[0];
+
       const profile = {
         uid: firebaseUser.uid,
         email: firebaseUser.email || '',
-        display_name: overrides.displayName || existing.display_name || firebaseUser.displayName || 'Scholar',
-        grade: overrides.grade || existing.grade || 'Grade 10',
+        display_name:
+          overrides.displayName ||
+          existing.display_name ||
+          firebaseUser.displayName ||
+          'Scholar',
+        country: resolvedCountry,
+        curriculum: resolvedCurriculum,
+        grade: resolvedGrade,
         avatar: overrides.avatar || existing.avatar || '🦁',
         xp: existing.xp ?? 150,
         streak: existing.streak ?? 1,
       };
+
       await setDoc(
         userRef,
         {
           display_name: profile.display_name,
+          country: profile.country,
+          curriculum: profile.curriculum,
           grade: profile.grade,
           avatar: profile.avatar,
           last_login: serverTimestamp(),
@@ -54,11 +100,20 @@ export default function AuthCard({ onAuthSuccess }) {
       firebaseUser.displayName ||
       (firebaseUser.email ? firebaseUser.email.split('@')[0] : 'Scholar');
 
+    const resolvedCountry = overrides.country || country || 'Kenya';
+    const resolvedCurriculum = COUNTRY_CONFIG[resolvedCountry]?.curriculum || 'CBC';
+    const countryGrades = COUNTRY_CONFIG[resolvedCountry]?.grades || ['Grade 10', 'Grade 11', 'Grade 12'];
+    const resolvedGrade = countryGrades.includes(overrides.grade || grade)
+      ? overrides.grade || grade
+      : countryGrades[0];
+
     const newProfile = {
       uid: firebaseUser.uid,
       email: firebaseUser.email || '',
       display_name: fallbackName,
-      grade: overrides.grade || grade || 'Grade 10',
+      country: resolvedCountry,
+      curriculum: resolvedCurriculum,
+      grade: resolvedGrade,
       avatar: overrides.avatar || avatar || '🦁',
       xp: 150,
       streak: 1,
@@ -72,12 +127,22 @@ export default function AuthCard({ onAuthSuccess }) {
 
   const formatAuthError = (err) => {
     const code = err?.code || '';
-    if (code === 'auth/email-already-in-use') return 'That email is already registered. Try logging in instead.';
-    if (code === 'auth/invalid-credential' || code === 'auth/wrong-password' || code === 'auth/user-not-found') {
+    if (code === 'auth/email-already-in-use') {
+      return 'That email is already registered. Try logging in instead.';
+    }
+    if (
+      code === 'auth/invalid-credential' ||
+      code === 'auth/wrong-password' ||
+      code === 'auth/user-not-found'
+    ) {
       return 'Invalid email or password.';
     }
-    if (code === 'auth/weak-password') return 'Password should be at least 6 characters.';
-    if (code === 'auth/popup-closed-by-user') return 'Google sign-in popup was closed before finishing.';
+    if (code === 'auth/weak-password') {
+      return 'Password should be at least 6 characters.';
+    }
+    if (code === 'auth/popup-closed-by-user') {
+      return 'Google sign-in popup was closed before finishing.';
+    }
     return err?.message || 'Authentication failed.';
   };
 
@@ -100,6 +165,8 @@ export default function AuthCard({ onAuthSuccess }) {
 
       const profile = await buildOrFetchProfile(cred.user, {
         displayName: mode === 'register' ? displayName.trim() : undefined,
+        country: mode === 'register' ? country : undefined,
+        curriculum: mode === 'register' ? COUNTRY_CONFIG[country]?.curriculum : undefined,
         grade: mode === 'register' ? grade : undefined,
         avatar: mode === 'register' ? avatar : undefined,
       });
@@ -121,6 +188,8 @@ export default function AuthCard({ onAuthSuccess }) {
     try {
       const cred = await signInWithPopup(auth, googleProvider);
       const profile = await buildOrFetchProfile(cred.user, {
+        country: mode === 'register' ? country : undefined,
+        curriculum: mode === 'register' ? COUNTRY_CONFIG[country]?.curriculum : undefined,
         grade: mode === 'register' ? grade : undefined,
         avatar: mode === 'register' ? avatar : undefined,
       });
@@ -140,7 +209,7 @@ export default function AuthCard({ onAuthSuccess }) {
       <div
         className="p-4 p-md-5 rounded-4 shadow-lg text-white w-100"
         style={{
-          maxWidth: '480px',
+          maxWidth: '500px',
           background: 'linear-gradient(145deg, #1e1b4b 0%, #312e81 55%, #1e293b 100%)',
           border: '3px solid #facc15',
           boxShadow: '0 12px 0 #0f172a, 0 20px 40px rgba(0,0,0,0.45)',
@@ -152,15 +221,15 @@ export default function AuthCard({ onAuthSuccess }) {
             className="badge rounded-pill px-3 py-2 mb-2 fw-bold text-dark"
             style={{ backgroundColor: '#facc15', letterSpacing: '1px' }}
           >
-            🎮 PLAYER PORTAL • KICD QUEST
+            🎮 PLAYER PORTAL • CBC & CAPS QUEST
           </span>
           <h2 className="fw-bold font-fun mb-1" style={{ textShadow: '0 2px 8px rgba(0,0,0,0.4)' }}>
             {mode === 'login' ? 'Welcome Back, Scholar!' : 'Create Your Hero Profile'}
           </h2>
           <p className="small text-light opacity-75 mb-0">
             {mode === 'login'
-              ? 'Sign in with email or Google to resume your quest & XP streak.'
-              : 'Pick your avatar and Senior School grade to unlock your subjects!'}
+              ? 'Sign in with email or Google to load your country curriculum & XP streak.'
+              : 'Pick your country (Kenya CBC or South Africa CAPS), avatar, and grade!'}
           </p>
         </div>
 
@@ -209,6 +278,39 @@ export default function AuthCard({ onAuthSuccess }) {
         <form onSubmit={handleSubmit} className="d-grid gap-3">
           {mode === 'register' && (
             <>
+              {/* Country Selection */}
+              <div>
+                <label className="form-label small fw-bold text-warning mb-1">
+                  SELECT COUNTRY & CURRICULUM
+                </label>
+                <div className="row g-2">
+                  {Object.entries(COUNTRY_CONFIG).map(([countryName, cfg]) => {
+                    const active = country === countryName;
+                    return (
+                      <div className="col-6" key={countryName}>
+                        <button
+                          type="button"
+                          onClick={() => setCountry(countryName)}
+                          className="btn w-100 rounded-3 py-2 text-center"
+                          style={{
+                            backgroundColor: active ? '#facc15' : 'rgba(15, 23, 42, 0.7)',
+                            color: active ? '#0f172a' : '#f8fafc',
+                            border: active ? '2px solid #ffffff' : '1px solid rgba(255,255,255,0.2)',
+                          }}
+                        >
+                          <div className="fw-bold small">
+                            {cfg.flag} {countryName}
+                          </div>
+                          <div style={{ fontSize: '0.72rem', opacity: 0.88 }}>
+                            {cfg.curriculum} Curriculum
+                          </div>
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+
               {/* Avatar Picker */}
               <div>
                 <label className="form-label small fw-bold text-warning mb-1">CHOOSE AVATAR</label>
@@ -238,7 +340,7 @@ export default function AuthCard({ onAuthSuccess }) {
                 <input
                   type="text"
                   className="form-control rounded-3 bg-dark text-white border-secondary"
-                  placeholder="e.g. Wanjiku Pro"
+                  placeholder={country === 'South Africa' ? 'e.g. Thabo Pro' : 'e.g. Wanjiku Pro'}
                   value={displayName}
                   onChange={(e) => setDisplayName(e.target.value)}
                   required
@@ -248,15 +350,11 @@ export default function AuthCard({ onAuthSuccess }) {
               {/* Grade Class Selection */}
               <div>
                 <label className="form-label small fw-bold text-warning mb-1">
-                  SELECT GRADE CLASS (UNLOCKS SUBJECTS)
+                  SELECT GRADE CLASS ({COUNTRY_CONFIG[country]?.curriculum})
                 </label>
                 <div className="row g-2">
-                  {[
-                    { g: 'Grade 10', count: '13 Subjects' },
-                    { g: 'Grade 11', count: '13 Subjects' },
-                    { g: 'Grade 12', count: '13 Subjects' },
-                  ].map(({ g, count }) => (
-                    <div className="col-4" key={g}>
+                  {availableGrades.map((g) => (
+                    <div className={availableGrades.length > 3 ? 'col-4' : 'col-4'} key={g}>
                       <button
                         type="button"
                         onClick={() => setGrade(g)}
@@ -268,7 +366,9 @@ export default function AuthCard({ onAuthSuccess }) {
                         }}
                       >
                         <div className="fw-bold small">{g}</div>
-                        <div style={{ fontSize: '0.7rem', opacity: 0.85 }}>{count}</div>
+                        <div style={{ fontSize: '0.68rem', opacity: 0.85 }}>
+                          {COUNTRY_CONFIG[country]?.curriculum}
+                        </div>
                       </button>
                     </div>
                   ))}
@@ -317,7 +417,7 @@ export default function AuthCard({ onAuthSuccess }) {
               ? '⏳ Connecting to Firebase...'
               : mode === 'login'
               ? '🚀 Enter Arena'
-              : `⚔️ Start ${grade} Quest (+150 XP)`}
+              : `⚔️ Start ${country} ${grade} Quest (+150 XP)`}
           </button>
         </form>
 

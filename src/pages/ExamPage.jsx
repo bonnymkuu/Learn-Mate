@@ -11,9 +11,15 @@ import {
 } from 'firebase/firestore';
 import { auth, db } from '../../firebase';
 import MathText from '../components/MathText';
+import { getPaperOptionsForSubject, buildKnecExamPrompt } from '../utils/knecExamEngine';
+import {
+  getCapsPaperOptionsForSubject,
+  buildCapsExamPrompt,
+} from '../utils/capsExamEngine';
+import './ExamPage.css';
 
 const GEMINI_API_KEY = (import.meta.env.VITE_GEMINI_API_KEY || '').trim();
-const DEFAULT_MODELS = ['gemini-3.8-flash'];
+const DEFAULT_MODELS = ['gemini-2.5-flash'];
 const GROQ_API_KEY = (
   import.meta.env.VITE_GROQ_API_KEY ||
   import.meta.env.GROQ_API_KEY ||
@@ -49,32 +55,10 @@ function parseJsonResponse(rawText = '') {
   return JSON.parse(cleaned);
 }
 
-export function getGeminiModels() {
-  const raw = (import.meta.env.VITE_GEMINI_MODELS || import.meta.env.GEMINI_MODELS || '').trim();
-  if (!raw) return DEFAULT_MODELS;
-
-  const parsed = raw
-    .split(',')
-    .map((m) => m.trim())
-    .filter(Boolean);
-
-  return parsed.length > 0 ? parsed : DEFAULT_MODELS;
-}
-
-function parseJsonResponse(rawText = '') {
-  let cleaned = rawText.trim();
-  if (cleaned.startsWith('```')) {
-    cleaned = cleaned.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '');
-  }
-  const startIdx = cleaned.indexOf('{');
-  if (startIdx > 0) {
-    cleaned = cleaned.slice(startIdx);
-  }
-  return JSON.parse(cleaned);
-}
-
 async function callGroqJson(prompt) {
-  const res = await fetch('[https://api.groq.com/openai/v1/chat/completions](https://api.groq.com/openai/v1/chat/completions)', {
+  const groqUrl = 'https://api.groq.com/openai/v1/chat/completions';
+
+  const res = await fetch(groqUrl, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -112,7 +96,10 @@ export async function callGeminiJson(prompt) {
     const models = getGeminiModels();
 
     for (const model of models) {
-      const url = `[https://generativelanguage.googleapis.com/v1beta/models/$](https://generativelanguage.googleapis.com/v1beta/models/$){encodeURIComponent(model)}:generateContent?key=${GEMINI_API_KEY}`;
+      const cleanModel = String(model || '')
+        .replace(/^models\//i, '')
+        .trim();
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(cleanModel)}:generateContent?key=${GEMINI_API_KEY}`;
 
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
@@ -130,7 +117,7 @@ export async function callGeminiJson(prompt) {
 
           if (!res.ok) {
             const errText = await res.text();
-            errors.push(`[gemini/${model}] HTTP ${res.status}: ${errText}`);
+            errors.push(`[gemini/${cleanModel}] HTTP ${res.status}: ${errText}`);
 
             if (res.status === 404) {
               break;
@@ -148,9 +135,9 @@ export async function callGeminiJson(prompt) {
 
           const json = await res.json();
           const text = json?.candidates?.[0]?.content?.parts?.[0]?.text || '';
-          return { parsed: parseJsonResponse(text), model: `gemini/${model}` };
+          return { parsed: parseJsonResponse(text), model: `gemini/${cleanModel}` };
         } catch (err) {
-          errors.push(`[gemini/${model}] ${err.message}`);
+          errors.push(`[gemini/${cleanModel}] ${err.message}`);
           break;
         }
       }
@@ -180,6 +167,15 @@ function slugify(value = '') {
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
+}
+
+function resolveCountry(rawCountry, rawCurriculum) {
+  const c = String(rawCountry || '').trim().toLowerCase();
+  const curr = String(rawCurriculum || '').trim().toLowerCase();
+  if (c === 'south africa' || c === 's.a' || c === 'za' || curr === 'caps') {
+    return 'South Africa';
+  }
+  return 'Kenya';
 }
 
 function normalizeExamSections(rawData = {}) {
@@ -222,55 +218,113 @@ function normalizeExamSections(rawData = {}) {
   return { ...data, section_a, section_b };
 }
 
-export default function ExamPage({ selectedGrade = 'Grade 10' }) {
-  // Curriculum state from Firestore
+export default function ExamPage({ user = null, selectedGrade = 'Grade 10' }) {
+  const [profileCountry, setProfileCountry] = useState(() =>
+    resolveCountry(user?.country, user?.curriculum)
+  );
+
+  useEffect(() => {
+    if (user?.country || user?.curriculum) {
+      setProfileCountry(resolveCountry(user?.country, user?.curriculum));
+      return;
+    }
+
+    let cancelled = false;
+    const syncFromFirestore = async () => {
+      try {
+        const saved = localStorage.getItem('learnmate_user');
+        if (saved && !cancelled) {
+          const parsed = JSON.parse(saved);
+          if (parsed?.country || parsed?.curriculum) {
+            setProfileCountry(resolveCountry(parsed.country, parsed.curriculum));
+          }
+        }
+      } catch {
+        // Ignore storage parse error
+      }
+
+      if (auth.currentUser?.uid) {
+        try {
+          const uSnap = await getDoc(doc(db, 'users', auth.currentUser.uid));
+          if (!cancelled && uSnap.exists()) {
+            const uData = uSnap.data();
+            setProfileCountry(resolveCountry(uData.country, uData.curriculum));
+          }
+        } catch {
+          // Ignore
+        }
+      }
+    };
+
+    syncFromFirestore();
+    return () => {
+      cancelled = true;
+    };
+  }, [user?.country, user?.curriculum]);
+
+  const isSouthAfrica = profileCountry === 'South Africa';
+  const curriculumLabel = isSouthAfrica ? 'CAPS' : 'KICD / CBC';
+  const collectionRoot = isSouthAfrica ? 'caps_curriculum' : 'kicd_curriculum';
+
   const [curriculumSubjects, setCurriculumSubjects] = useState([]);
   const [loadingCurriculum, setLoadingCurriculum] = useState(false);
 
-  // Form controls (no auto-generation on load)
-  const [examMode, setExamMode] = useState('CAT'); // 'CAT' | 'FULL EXAM'
+  const [examMode, setExamMode] = useState('CAT');
+  const [paperCode, setPaperCode] = useState('Paper 1');
   const [activeSubject, setActiveSubject] = useState('');
   const [selectedStrand, setSelectedStrand] = useState('');
   const [selectedSubstrand, setSelectedSubstrand] = useState('');
 
-  // Generation & Progress Bar state
   const [generating, setGenerating] = useState(false);
   const [progress, setProgress] = useState(0);
   const [progressStage, setProgressStage] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
-  // Active Exam Paper state
   const [paper, setPaper] = useState(null);
   const [activeSection, setActiveSection] = useState('A');
 
-  // Section I state
   const [qIndex, setQIndex] = useState(0);
   const [selectedOption, setSelectedOption] = useState(null);
   const [isAnswered, setIsAnswered] = useState(false);
   const [sectionAScore, setSectionAScore] = useState(0);
 
-  // Section II state
   const [bIndex, setBIndex] = useState(0);
   const [essayInput, setEssayInput] = useState('');
   const [gradingLoading, setGradingLoading] = useState(false);
   const [essayResult, setEssayResult] = useState(null);
   const [sectionBScore, setSectionBScore] = useState(0);
 
-  // Completion & Firestore submission state
   const [examFinished, setExamFinished] = useState(false);
   const [submittingResult, setSubmittingResult] = useState(false);
   const [submissionReceipt, setSubmissionReceipt] = useState(null);
 
-  // Load KICD subjects, strands, and sub-strands from Firestore when grade changes
+  const paperOptions = isSouthAfrica
+    ? getCapsPaperOptionsForSubject(activeSubject, selectedGrade)
+    : getPaperOptionsForSubject(activeSubject);
+
+  const selectedPaperOption =
+    paperOptions.find((p) => p.id === paperCode) || paperOptions[0];
+
+  useEffect(() => {
+    const validIds = paperOptions.map((o) => o.id);
+    if (validIds.length > 0 && !validIds.includes(paperCode)) {
+      setPaperCode(validIds[0]);
+    }
+  }, [isSouthAfrica, activeSubject, selectedGrade]);
+
   useEffect(() => {
     let cancelled = false;
 
     const loadCurriculum = async () => {
       setLoadingCurriculum(true);
       setErrorMsg('');
+      setPaper(null);
+      setExamFinished(false);
+      setSubmissionReceipt(null);
+
       try {
         const gradeId = slugify(selectedGrade) || 'grade_10';
-        const snap = await getDocs(collection(db, 'kicd_curriculum', gradeId, 'subjects'));
+        const snap = await getDocs(collection(db, collectionRoot, gradeId, 'subjects'));
         if (cancelled) return;
 
         const subjects = snap.docs.map((d) => {
@@ -303,7 +357,9 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
         }
       } catch (err) {
         if (!cancelled) {
-          setErrorMsg(err.message || 'Could not load KICD curriculum from Firebase.');
+          setErrorMsg(
+            err.message || `Could not load ${curriculumLabel} curriculum from Firebase.`
+          );
         }
       } finally {
         if (!cancelled) setLoadingCurriculum(false);
@@ -314,18 +370,24 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
     return () => {
       cancelled = true;
     };
-  }, [selectedGrade]);
+  }, [selectedGrade, collectionRoot, curriculumLabel]);
 
-  // Smooth simulated progress bar while waiting for AI JSON generation
   useEffect(() => {
     if (!generating) return;
 
-    const stages = [
-      { threshold: 20, label: '📡 Connecting to KNEC Online AI Examiner...' },
-      { threshold: 45, label: '📚 Mapping KICD Strand & Sub-strand Outcomes...' },
-      { threshold: 72, label: '✍️ Generating Section I & Section II Questions...' },
-      { threshold: 92, label: '☁️ Saving Active Exam to Firebase Firestore...' },
-    ];
+    const stages = isSouthAfrica
+      ? [
+          { threshold: 20, label: '📡 Connecting to CAPS / DBE Online AI Examiner...' },
+          { threshold: 45, label: '📚 Mapping CAPS Strand & Topic Outcomes...' },
+          { threshold: 72, label: '✍️ Setting CAPS Structured & Short-Answer Items...' },
+          { threshold: 92, label: '☁️ Saving Active Exam to Firebase Firestore...' },
+        ]
+      : [
+          { threshold: 20, label: '📡 Connecting to KNEC Online AI Examiner...' },
+          { threshold: 45, label: '📚 Mapping KICD Strand & Sub-strand Outcomes...' },
+          { threshold: 72, label: '✍️ Setting KNEC Structured & Short-Answer Items...' },
+          { threshold: 92, label: '☁️ Saving Active Exam to Firebase Firestore...' },
+        ];
 
     const interval = setInterval(() => {
       setProgress((prev) => {
@@ -339,7 +401,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
     }, 350);
 
     return () => clearInterval(interval);
-  }, [generating]);
+  }, [generating, isSouthAfrica]);
 
   const currentSubjectObj = curriculumSubjects.find((s) => s.subject === activeSubject);
   const availableStrands = currentSubjectObj?.strands || [];
@@ -348,6 +410,12 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
 
   const handleSubjectChange = (newSubject) => {
     setActiveSubject(newSubject);
+    const opts = isSouthAfrica
+      ? getCapsPaperOptionsForSubject(newSubject, selectedGrade)
+      : getPaperOptionsForSubject(newSubject);
+    if (!opts.some((o) => o.id === paperCode)) {
+      setPaperCode(opts[0]?.id || 'Paper 1');
+    }
     const subjObj = curriculumSubjects.find((s) => s.subject === newSubject);
     const firstStrand = subjObj?.strands?.[0];
     setSelectedStrand(firstStrand?.strand || '');
@@ -360,14 +428,17 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
     setSelectedSubstrand(strandObj?.substrands?.[0] || '');
   };
 
-  // Triggered ONLY when user submits the setup form
   const handleGeneratePaper = async (e) => {
     e.preventDefault();
     if (!activeSubject || generating) return;
 
     setGenerating(true);
     setProgress(8);
-    setProgressStage('🚀 Initializing KICD Exam Engine...');
+    setProgressStage(
+      isSouthAfrica
+        ? '🚀 Initializing South Africa CAPS Exam Setting Engine...'
+        : '🚀 Initializing KNEC Exam Setting Engine...'
+    );
     setErrorMsg('');
     setPaper(null);
     setExamFinished(false);
@@ -388,7 +459,7 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
 
       let allTopics = [];
       try {
-        const subjSnap = await getDoc(doc(db, 'kicd_curriculum', gradeId, 'subjects', subjectId));
+        const subjSnap = await getDoc(doc(db, collectionRoot, gradeId, 'subjects', subjectId));
         if (subjSnap.exists()) {
           const sData = subjSnap.data();
           allTopics = (sData.strands || []).flatMap((s) => [
@@ -401,68 +472,30 @@ export default function ExamPage({ selectedGrade = 'Grade 10' }) {
       }
 
       const isCat = examMode.trim().toUpperCase() === 'CAT';
-      const targetTotal = isCat ? 30 : 100;
-      const secACount = isCat ? 5 : 10;
-      const secBCount = isCat ? 1 : 4;
-      const chosenStrand = selectedStrand.trim() || 'All KICD Strands';
+      const targetTotal = isCat ? 30 : selectedPaperOption.marks;
+      const chosenStrand =
+        selectedStrand.trim() || (isSouthAfrica ? 'All CAPS Strands' : 'All KICD Strands');
       const chosenSubstrand = selectedSubstrand.trim() || chosenStrand;
 
-      const scopeRule = isCat
-        ? `This is a TOPIC CAT (30 marks total) strictly testing Strand: "${chosenStrand}" and Sub-strand: "${chosenSubstrand}".`
-        : `This is a FULL EXAM PAPER (100 marks total) for ${selectedGrade} ${activeSubject} across the KICD curriculum, emphasizing Strand "${chosenStrand}" and Sub-strand "${chosenSubstrand}".`;
-
-      const prompt = `
-You are a senior Kenyan examiner setting an authentic KNEC / KICD Senior School exam paper.
-
-Grade: ${selectedGrade}
-Subject: ${activeSubject}
-Exam Type: ${examMode}
-Target Total Marks: ${targetTotal}
-Selected Strand: ${chosenStrand}
-Selected Sub-strand: ${chosenSubstrand}
-
-KICD Curriculum Reference:
-${allTopics.map((t) => `- ${t}`).join('\n') || '- Official KICD syllabus'}
-
-Instructions:
-1. ${scopeRule}
-2. Use authentic KNEC / CBE phrasing, Kenyan contexts where fitting, SI units, and LaTeX math ($...$) where helpful.
-3. Ensure marks across section_a and section_b sum to ${targetTotal}.
-4. section_a must have ${secACount} multiple-choice questions (4 distinct options, answer matching one option, integer marks, step-by-step explanation).
-5. section_b must have ${secBCount} structured/calculation questions (number, integer marks, title, description, marking_scheme).
-
-Respond ONLY with valid JSON:
-{
-  "paper_info": {
-    "council": "KENYA NATIONAL EXAMINATIONS COUNCIL (KNEC)",
-    "tier": "KICD SENIOR SCHOOL / KCBE (${selectedGrade})",
-    "subject": "${activeSubject}",
-    "exam_type": "${examMode}",
-    "strand": "${chosenStrand}",
-    "substrand": "${chosenSubstrand}",
-    "total_marks": ${targetTotal}
-  },
-  "section_a": [
-    {
-      "number": 1,
-      "marks": 2,
-      "question": "string",
-      "options": ["string", "string", "string", "string"],
-      "answer": "string",
-      "explanation": "string"
-    }
-  ],
-  "section_b": [
-    {
-      "number": 1,
-      "marks": 20,
-      "title": "string",
-      "description": "string",
-      "marking_scheme": "string"
-    }
-  ]
-}
-`;
+      const prompt = isSouthAfrica
+        ? buildCapsExamPrompt({
+            selectedGrade,
+            activeSubject,
+            examMode,
+            paperCode,
+            chosenStrand,
+            chosenSubstrand,
+            allTopics,
+          })
+        : buildKnecExamPrompt({
+            selectedGrade,
+            activeSubject,
+            examMode,
+            paperCode,
+            chosenStrand,
+            chosenSubstrand,
+            allTopics,
+          });
 
       const { parsed, model } = await callGeminiJson(prompt);
       const normalized = normalizeExamSections(parsed);
@@ -481,15 +514,30 @@ Respond ONLY with valid JSON:
         paper_info: {
           ...(normalized.paper_info || {}),
           exam_id: examId,
-          council: 'KENYA NATIONAL EXAMINATIONS COUNCIL (KNEC)',
-          tier: `KICD SENIOR SCHOOL / KCBE (${selectedGrade})`,
+          country: profileCountry,
+          curriculum: isSouthAfrica ? 'CAPS' : 'CBC',
+          council: isSouthAfrica
+            ? 'DEPARTMENT OF BASIC EDUCATION (DBE) • CAPS / NSC'
+            : 'KENYA NATIONAL EXAMINATIONS COUNCIL (KNEC)',
+          assessment_title:
+            normalized.paper_info?.assessment_title ||
+            (isCat
+              ? isSouthAfrica
+                ? 'CAPS CONTROL TEST / CAT'
+                : 'CONTINUOUS ASSESSMENT TEST (CAT)'
+              : `${paperCode.toUpperCase()} EXAMINATION`),
+          tier: isSouthAfrica
+            ? `SOUTH AFRICA CAPS (${selectedGrade})`
+            : `KICD SENIOR SCHOOL / KCBE (${selectedGrade})`,
+          paper: paperCode,
+          duration: isCat ? '45 Minutes' : selectedPaperOption.duration,
           grade: selectedGrade,
           subject: activeSubject,
           exam_type: examMode,
           strand: chosenStrand,
           substrand: chosenSubstrand,
           total_marks: computedTotal > 0 ? computedTotal : targetTotal,
-          source: `online-ai (gemini/${model})`,
+          source: `online-ai (${model})`,
         },
       };
 
@@ -512,6 +560,10 @@ Respond ONLY with valid JSON:
     }
   };
 
+  const handleDownloadPdf = () => {
+    window.print();
+  };
+
   const sectionAQuestions = paper?.section_a || [];
   const sectionBQuestions = paper?.section_b || [];
   const currentAQ = sectionAQuestions[qIndex];
@@ -519,7 +571,7 @@ Respond ONLY with valid JSON:
 
   const totalEarnedMarks = sectionAScore + sectionBScore;
   const totalPossibleMarks =
-    paper?.paper_info?.total_marks || (examMode === 'CAT' ? 30 : 100);
+    paper?.paper_info?.total_marks || (examMode === 'CAT' ? 30 : selectedPaperOption.marks);
 
   const handleChooseOption = (opt) => {
     if (isAnswered || !currentAQ) return;
@@ -551,8 +603,12 @@ Respond ONLY with valid JSON:
     setErrorMsg('');
 
     try {
+      const examinerRole = isSouthAfrica
+        ? 'South African CAPS / NSC examiner'
+        : 'KNEC examiner';
+
       const evalPrompt = `
-You are a KNEC examiner grading a student's structured response.
+You are a ${examinerRole} grading a student's structured response.
 
 Question:
 ${currentBQ.description}
@@ -615,8 +671,11 @@ Respond ONLY with valid JSON:
       await addDoc(collection(db, 'exam_results'), {
         userId: auth.currentUser?.uid || null,
         exam_id: examId,
+        country: profileCountry,
+        curriculum: isSouthAfrica ? 'CAPS' : 'CBC',
         grade: selectedGrade,
         subject: activeSubject,
+        paper: paperCode,
         exam_type: examMode,
         strand: selectedStrand,
         substrand: selectedSubstrand,
@@ -657,56 +716,8 @@ Respond ONLY with valid JSON:
 
   return (
     <div className="exam-arena-wrapper">
-      <style>{`
-        .exam-hero-card {
-          background: linear-gradient(135deg, #0f172a 0%, #1e1b4b 55%, #311042 100%);
-          border: 2px solid #ec4899;
-          box-shadow: 0 12px 35px rgba(15, 23, 42, 0.35), 0 0 25px rgba(236, 72, 153, 0.25);
-        }
-        .gold-divider {
-          height: 2px;
-          background: linear-gradient(90deg, transparent, #facc15, #ec4899, #38bdf8, transparent);
-          background-size: 200% 100%;
-          animation: sweepGold 3s linear infinite;
-        }
-        @keyframes sweepGold {
-          0% { background-position: 200% 0; }
-          100% { background-position: -200% 0; }
-        }
-        .mode-pill-card {
-          cursor: pointer;
-          transition: all 0.2s ease;
-          background: rgba(255, 255, 255, 0.06);
-          border: 2px solid rgba(255, 255, 255, 0.16);
-        }
-        .mode-pill-card:hover {
-          transform: translateY(-2px);
-          border-color: #38bdf8;
-        }
-        .mode-pill-card.active {
-          background: linear-gradient(135deg, rgba(236, 72, 153, 0.32), rgba(56, 189, 248, 0.25));
-          border-color: #facc15;
-          box-shadow: 0 0 20px rgba(250, 204, 21, 0.3);
-        }
-        .substrand-radio-card {
-          cursor: pointer;
-          transition: all 0.18s ease;
-          background: rgba(15, 23, 42, 0.72);
-          border: 1.5px solid rgba(255, 255, 255, 0.15);
-        }
-        .substrand-radio-card:hover {
-          border-color: #38bdf8;
-          background: rgba(30, 41, 59, 0.9);
-        }
-        .substrand-radio-card.selected {
-          border-color: #ec4899;
-          background: linear-gradient(90deg, rgba(236, 72, 153, 0.28), rgba(56, 189, 248, 0.18));
-          box-shadow: 0 0 15px rgba(236, 72, 153, 0.35);
-        }
-      `}</style>
-
       {errorMsg && (
-        <div className="alert alert-danger rounded-4 shadow-sm mb-4 d-flex justify-content-between align-items-center">
+        <div className="alert alert-danger rounded-4 shadow-sm mb-4 d-flex justify-content-between align-items-center no-print">
           <span>⚠️ {errorMsg}</span>
           <button
             type="button"
@@ -719,13 +730,15 @@ Respond ONLY with valid JSON:
 
       {/* ==================== 1. SETUP FORM & PROGRESS BAR ==================== */}
       {!paper && (
-        <div className="exam-hero-card p-4 p-md-5 rounded-4 text-white mb-4">
+        <div className="exam-hero-card p-4 p-md-5 rounded-4 text-white mb-4 no-print">
           <div className="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
             <span
               className="badge rounded-pill px-3 py-1 fw-bold text-dark"
               style={{ background: 'linear-gradient(90deg, #facc15, #fb923c)' }}
             >
-              🇰🇪 KNEC / KICD EXAMINATION ENGINE
+              {isSouthAfrica
+                ? '🇿🇦 SOUTH AFRICA CAPS / DBE EXAMINATION ENGINE'
+                : '🇰🇪 KNEC / KICD EXAMINATION ENGINE'}
             </span>
             <span className="badge bg-info text-dark rounded-pill px-3 py-1 fw-bold">
               {selectedGrade}
@@ -736,14 +749,14 @@ Respond ONLY with valid JSON:
             Configure Your Assessment Paper
           </h2>
           <p className="text-light opacity-75 mb-3">
-            Select your exam tier, subject, curriculum strand, and specific sub-strand below, then click{' '}
-            <strong>Generate Exam</strong>.
+            {isSouthAfrica
+              ? 'Set your exam using South Africa CAPS assessment structure: choose format, subject, paper architecture, strand, and topic, then click Generate Exam.'
+              : 'Set your exam using KNEC assessment structure: choose format, subject, paper architecture, strand, and sub-strand, then click Generate Exam.'}
           </p>
 
           <div className="gold-divider mb-4" />
 
           <form onSubmit={handleGeneratePaper}>
-            {/* STEP 1: EXAM TYPE */}
             <div className="mb-4">
               <label className="form-label fw-bold text-warning small text-uppercase">
                 1. Choose Assessment Format
@@ -752,15 +765,21 @@ Respond ONLY with valid JSON:
                 {[
                   {
                     id: 'CAT',
-                    title: '📝 Continuous Assessment Test (CAT)',
+                    title: isSouthAfrica
+                      ? '📝 CAPS Control Test / CAT'
+                      : '📝 Continuous Assessment Test (CAT)',
                     marks: '30 Marks',
-                    desc: 'Focused assessment targeting your selected sub-strand',
+                    desc: isSouthAfrica
+                      ? 'Structured by subject family on your selected topic'
+                      : 'Structured by subject family on your selected sub-strand',
                   },
                   {
                     id: 'FULL EXAM',
-                    title: '🏆 Full KNEC Examination Paper',
-                    marks: '100 Marks',
-                    desc: 'Comprehensive Section I & Section II paper across the curriculum',
+                    title: isSouthAfrica
+                      ? '🏆 Full CAPS Examination Paper'
+                      : '🏆 Full KNEC Examination Paper',
+                    marks: `${selectedPaperOption.marks} Marks`,
+                    desc: selectedPaperOption.desc,
                   },
                 ].map((item) => (
                   <div className="col-md-6" key={item.id}>
@@ -781,7 +800,6 @@ Respond ONLY with valid JSON:
               </div>
             </div>
 
-            {/* STEP 2 & 3: SUBJECT & STRAND */}
             <div className="row g-3 mb-4">
               <div className="col-md-5">
                 <label className="form-label fw-bold text-info small text-uppercase">
@@ -803,31 +821,54 @@ Respond ONLY with valid JSON:
 
               <div className="col-md-7">
                 <label className="form-label fw-bold text-info small text-uppercase">
-                  3. Select Curriculum Strand
+                  3. {isSouthAfrica ? 'CAPS Paper Architecture' : 'KNEC Paper Architecture'} (
+                  {selectedPaperOption.duration})
                 </label>
                 <select
                   className="form-select form-select-lg rounded-4 fw-semibold bg-dark text-white border-info"
-                  value={selectedStrand}
-                  onChange={(e) => handleStrandChange(e.target.value)}
-                  disabled={loadingCurriculum || generating || availableStrands.length === 0}
+                  value={paperCode}
+                  onChange={(e) => setPaperCode(e.target.value)}
+                  disabled={loadingCurriculum || generating}
                 >
-                  {availableStrands.map((st, idx) => (
-                    <option key={idx} value={st.strand}>
-                      {st.strand}
+                  {paperOptions.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.label} ({p.marks}M • {p.duration})
                     </option>
                   ))}
                 </select>
               </div>
             </div>
 
-            {/* STEP 4: SUB-STRAND RADIO BUTTONS */}
+            <div className="mb-4">
+              <label className="form-label fw-bold text-info small text-uppercase">
+                4. {isSouthAfrica ? 'Select CAPS Strand / Content Area' : 'Select Curriculum Strand'}
+              </label>
+              <select
+                className="form-select form-select-lg rounded-4 fw-semibold bg-dark text-white border-info"
+                value={selectedStrand}
+                onChange={(e) => handleStrandChange(e.target.value)}
+                disabled={loadingCurriculum || generating || availableStrands.length === 0}
+              >
+                {availableStrands.map((st, idx) => (
+                  <option key={idx} value={st.strand}>
+                    {st.strand}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <div className="mb-4">
               <label className="form-label fw-bold text-warning small text-uppercase d-block mb-2">
-                4. Choose Target Sub-Strand (Radio Selection)
+                5.{' '}
+                {isSouthAfrica
+                  ? 'Choose Target Topic / Subtopic (Radio Selection)'
+                  : 'Choose Target Sub-Strand (Radio Selection)'}
               </label>
 
               {loadingCurriculum ? (
-                <div className="text-light opacity-75 py-2">Loading KICD sub-strands...</div>
+                <div className="text-light opacity-75 py-2">
+                  Loading {curriculumLabel} topics...
+                </div>
               ) : (
                 <div className="d-grid gap-2">
                   {availableSubstrands.map((sub, idx) => {
@@ -844,7 +885,7 @@ Respond ONLY with valid JSON:
                         <input
                           id={radioId}
                           type="radio"
-                          name="kicd_substrand"
+                          name="curriculum_substrand"
                           className="form-check-input mt-0"
                           style={{ width: '1.25rem', height: '1.25rem', accentColor: '#ec4899' }}
                           checked={checked}
@@ -859,7 +900,6 @@ Respond ONLY with valid JSON:
               )}
             </div>
 
-            {/* PROGRESS BAR OR GENERATE CTA */}
             {generating ? (
               <div
                 className="p-4 rounded-4 mt-3"
@@ -906,7 +946,7 @@ Respond ONLY with valid JSON:
                     border: '2px solid #fff',
                   }}
                 >
-                  ⚡ Generate {examMode} Paper
+                  ⚡ Generate {examMode} ({paperCode})
                 </button>
               </div>
             )}
@@ -917,9 +957,97 @@ Respond ONLY with valid JSON:
       {/* ==================== 2. ACTIVE EXAM PAPER VIEW ==================== */}
       {paper && (
         <>
-          {/* KNEC PAPER HEADER HUD */}
+          <div className="knec-pdf-sheet">
+            <div className="knec-header-box">
+              <div className="knec-header-top">
+                <div style={{ fontWeight: 700, fontSize: '1.05rem', letterSpacing: '0.5px' }}>
+                  {paper?.paper_info?.council ||
+                    (isSouthAfrica
+                      ? 'DEPARTMENT OF BASIC EDUCATION (DBE) • CAPS / NSC'
+                      : 'THE KENYA NATIONAL EXAMINATIONS COUNCIL')}
+                </div>
+                <div style={{ fontWeight: 700, fontSize: '0.98rem', marginTop: '2px' }}>
+                  {paper?.paper_info?.assessment_title || `${examMode} — ${paperCode.toUpperCase()}`}
+                </div>
+                <div style={{ fontSize: '0.88rem', marginTop: '2px' }}>
+                  {paper?.paper_info?.tier ||
+                    (isSouthAfrica
+                      ? `SOUTH AFRICA CAPS (${selectedGrade})`
+                      : `KICD SENIOR SCHOOL (${selectedGrade})`)}
+                </div>
+              </div>
+
+              <div className="knec-meta-grid">
+                <div>
+                  <strong>SUBJECT:</strong> {activeSubject}
+                </div>
+                <div>
+                  <strong>PAPER / TYPE:</strong> {paperCode} ({examMode})
+                </div>
+                <div>
+                  <strong>GRADE / LEVEL:</strong> {selectedGrade}
+                </div>
+                <div>
+                  <strong>TIME / TOTAL MARKS:</strong> {paper?.paper_info?.duration || '2 Hours'} —{' '}
+                  {totalPossibleMarks} Marks
+                </div>
+                <div>
+                  <strong>{isSouthAfrica ? 'STRAND / AREA:' : 'STRAND:'}</strong>{' '}
+                  {paper?.paper_info?.strand || selectedStrand}
+                </div>
+                <div>
+                  <strong>{isSouthAfrica ? 'TOPIC:' : 'SUB-STRAND:'}</strong>{' '}
+                  {paper?.paper_info?.substrand || selectedSubstrand}
+                </div>
+              </div>
+
+              <div className="knec-instructions-box">
+                <strong>INSTRUCTIONS TO CANDIDATES:</strong>
+                <div>1. Write your Name, Student/Exam Number, and Date before starting.</div>
+                <div>2. Answer all questions in Section I and Section II following the mark allocations shown.</div>
+                <div>3. Show all working clearly where calculations, steps, or explanations are required.</div>
+              </div>
+            </div>
+
+            <div style={{ marginBottom: '16px' }}>
+              <div style={{ fontWeight: 700, borderBottom: '1px solid #000', marginBottom: '8px' }}>
+                SECTION I ({sectionAQuestions.reduce((a, q) => a + (Number(q.marks) || 0), 0)} MARKS)
+              </div>
+              {sectionAQuestions.map((q) => (
+                <div key={q.number} style={{ marginBottom: '10px', fontSize: '0.95rem' }}>
+                  <div>
+                    <strong>{q.number}.</strong> {q.question} <strong>[{q.marks} marks]</strong>
+                  </div>
+                  {Array.isArray(q.options) && q.options.length > 0 && (
+                    <div style={{ paddingLeft: '18px', marginTop: '3px' }}>
+                      {q.options.map((opt, i) => (
+                        <span key={i} style={{ marginRight: '16px' }}>
+                          <strong>{['A', 'B', 'C', 'D'][i]}.</strong> {opt}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+
+            <div>
+              <div style={{ fontWeight: 700, borderBottom: '1px solid #000', marginBottom: '8px' }}>
+                SECTION II ({sectionBQuestions.reduce((a, q) => a + (Number(q.marks) || 0), 0)} MARKS)
+              </div>
+              {sectionBQuestions.map((bq) => (
+                <div key={bq.number} style={{ marginBottom: '14px', fontSize: '0.95rem' }}>
+                  <div>
+                    <strong>{bq.number}. {bq.title}</strong> <strong>[{bq.marks} marks]</strong>
+                  </div>
+                  <div style={{ whiteSpace: 'pre-wrap', marginTop: '4px' }}>{bq.description}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+
           <div
-            className="p-4 rounded-4 mb-4 text-white shadow-lg d-flex flex-wrap justify-content-between align-items-center gap-3"
+            className="p-4 rounded-4 mb-4 text-white shadow-lg d-flex flex-wrap justify-content-between align-items-center gap-3 no-print"
             style={{
               background: 'linear-gradient(135deg, #1e1b4b 0%, #312e81 60%, #4338ca 100%)',
               border: '2px solid #facc15',
@@ -931,8 +1059,12 @@ Respond ONLY with valid JSON:
                   className="badge rounded-pill px-3 py-1 fw-bold text-dark"
                   style={{ backgroundColor: '#facc15' }}
                 >
-                  {paper?.paper_info?.council || 'KENYA NATIONAL EXAMINATIONS COUNCIL'}
+                  {paper?.paper_info?.council ||
+                    (isSouthAfrica
+                      ? 'DEPARTMENT OF BASIC EDUCATION (DBE) • CAPS / NSC'
+                      : 'KENYA NATIONAL EXAMINATIONS COUNCIL')}
                 </span>
+                <span className="badge bg-warning text-dark rounded-pill fw-bold">{paperCode}</span>
                 <span className="badge bg-info text-dark rounded-pill fw-bold">{examMode}</span>
                 {paper?.paper_info?.source?.startsWith('online-ai') && (
                   <span className="badge bg-success rounded-pill fw-bold">
@@ -942,7 +1074,8 @@ Respond ONLY with valid JSON:
               </div>
               <h3 className="fw-bold font-fun mb-1 text-white">{activeSubject}</h3>
               <div className="small text-warning fw-semibold">
-                🎯 {paper?.paper_info?.substrand || selectedSubstrand}
+                🎯 {paper?.paper_info?.substrand || selectedSubstrand} •{' '}
+                {paper?.paper_info?.duration || selectedPaperOption.duration}
               </div>
             </div>
 
@@ -979,6 +1112,15 @@ Respond ONLY with valid JSON:
 
               <button
                 type="button"
+                onClick={handleDownloadPdf}
+                className="btn btn-sm btn-warning text-dark rounded-pill px-3 fw-bold"
+                title="Download examination paper as PDF"
+              >
+                📄 Download PDF
+              </button>
+
+              <button
+                type="button"
                 onClick={resetToSetupForm}
                 className="btn btn-sm btn-outline-light rounded-pill px-3 fw-bold"
               >
@@ -987,9 +1129,8 @@ Respond ONLY with valid JSON:
             </div>
           </div>
 
-          {/* EXAM COMPLETION & FIRESTORE RECEIPT */}
           {examFinished ? (
-            <div className="glass-panel p-5 rounded-4 text-center shadow-lg">
+            <div className="glass-panel p-5 rounded-4 text-center shadow-lg no-print">
               <span className="display-2 d-block mb-3">🏆</span>
               <h2 className="fw-bold font-fun text-dark mb-2">Examination Submitted & Recorded!</h2>
               <p className="fs-4 text-dark mb-3">
@@ -1031,15 +1172,23 @@ Respond ONLY with valid JSON:
                 </div>
               ) : null}
 
-              <button
-                onClick={resetToSetupForm}
-                className="btn btn-gradient rounded-pill px-5 py-3 fw-bold fs-5 shadow"
-              >
-                📝 Configure Another Exam
-              </button>
+              <div className="d-flex flex-wrap justify-content-center gap-3">
+                <button
+                  onClick={handleDownloadPdf}
+                  className="btn btn-outline-dark rounded-pill px-4 py-3 fw-bold"
+                >
+                  📄 Download PDF Copy
+                </button>
+                <button
+                  onClick={resetToSetupForm}
+                  className="btn btn-gradient rounded-pill px-5 py-3 fw-bold fs-5 shadow"
+                >
+                  📝 Configure Another Exam
+                </button>
+              </div>
             </div>
           ) : activeSection === 'A' && currentAQ ? (
-            <div className="glass-panel p-4 rounded-4 shadow-lg">
+            <div className="glass-panel p-4 rounded-4 shadow-lg no-print">
               <div className="d-flex justify-content-between align-items-center mb-3">
                 <span className="badge bg-primary rounded-pill px-3 py-2 fs-6">
                   SECTION I • Question {currentAQ.number} of {sectionAQuestions.length}
@@ -1119,7 +1268,7 @@ Respond ONLY with valid JSON:
               )}
             </div>
           ) : (
-            <div className="glass-panel p-4 rounded-4 shadow-lg">
+            <div className="glass-panel p-4 rounded-4 shadow-lg no-print">
               {currentBQ ? (
                 <>
                   <div className="d-flex justify-content-between align-items-center mb-3">
