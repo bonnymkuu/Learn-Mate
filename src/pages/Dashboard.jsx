@@ -20,7 +20,7 @@ const COUNTRY_META = {
     flag: '🇰🇪',
     curriculum: 'CBC',
     collectionRoot: 'kicd_curriculum',
-    grades: ['Grade 10', 'Grade 11', 'Grade 12'],
+    grades: ['Grade 1', 'Grade 2', 'Grade 3', 'Grade 4', 'Grade 5', 'Grade 6', 'Grade 7', 'Grade 8', 'Grade 9', 'Grade 10', 'Grade 11', 'Grade 12'],
     bannerTitle: '🎓 CBC Senior School Academic Portal',
     bannerIntro:
       'Exploring the Kenyan CBC Senior School Framework: Master specialized concepts across STEM, Social Sciences, and Languages.',
@@ -35,7 +35,7 @@ const COUNTRY_META = {
     flag: '🇿🇦',
     curriculum: 'CAPS',
     collectionRoot: 'caps_curriculum',
-    grades: ['Grade 7', 'Grade 8', 'Grade 9', 'Grade 10', 'Grade 11', 'Grade 12'],
+    grades: ['Grade 1', 'Grade 2', 'Grade 3', 'Grade 4', 'Grade 5', 'Grade 6', 'Grade 7', 'Grade 8', 'Grade 9', 'Grade 10', 'Grade 11', 'Grade 12'],
     bannerTitle: '🎓 South Africa CAPS Academic Portal',
     bannerIntro:
       'Exploring the South African CAPS Framework across Senior Phase and FET (NSC): Master Mathematics, Sciences, Commerce, Humanities, and IT.',
